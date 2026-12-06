@@ -68,7 +68,7 @@ _LINKABLE = re.compile(r"^https?://[^\s<>()\\[\]]+$")
 
 def crawl(repo, out_dir, client=None, limit=DEFAULT_LIMIT, target="origin/master",
           max_zip_bytes=DEFAULT_MAX_ZIP_MB * 1000 * 1000, min_downloads=0,
-          ledger=None, fresh=False, log=None):
+          ledger=None, fresh=False, log=None, roots=None):
     """Build a compatibility board for the registry and write it to ``out_dir``.
 
     Raises only for conditions that make the whole run pointless: an
@@ -102,7 +102,7 @@ def crawl(repo, out_dir, client=None, limit=DEFAULT_LIMIT, target="origin/master
         log("comfy-import-guard: resuming, %d of %d pack(s) already done" % (len(done), total))
 
     analyser = _Analyser(repo, client, sha, Path(repo.cache_dir) / "packs",
-                         max_zip_bytes, ledger)
+                         max_zip_bytes, ledger, roots=roots)
     try:
         for i, entry in enumerate(pending, 1):
             try:
@@ -227,12 +227,13 @@ class _Analyser:
     rebuilding them per pack would re-parse the same files once per pack.
     """
 
-    def __init__(self, repo, client, sha, pack_cache, max_zip_bytes, ledger=None):
+    def __init__(self, repo, client, sha, pack_cache, max_zip_bytes, ledger=None, roots=None):
         self.repo = repo
         self.client = client
         self.pack_cache = Path(pack_cache)
         self.max_zip_bytes = max_zip_bytes
         self.ledger = ledger
+        self.roots = roots
         self.resolver = Resolver(repo, sha)
         self.sig = SignatureResolver(self.resolver)
         self.blame = {}
@@ -281,10 +282,10 @@ class _Analyser:
 
         with source:
             checked = check_pack(self.resolver, entry["id"], source,
-                                 self.ledger, self.sig, self.blame)
+                                 self.ledger, self.sig, self.blame, roots=self.roots)
             if checked["python_files"] == 0:
                 return _skip(record, "archive holds no Python files")
-            derived = derive_requires(self.repo, source)
+            derived = derive_requires(self.repo, source, roots=self.roots)
 
         record["pythonFiles"] = checked["python_files"]
         record["unparseable"] = checked["unparseable"]
@@ -294,7 +295,9 @@ class _Analyser:
                                   if r["status"] not in SIGNATURE_STATUSES]
         record["unbindableAtRef"] = [_finding(r) for r in checked["breaking"]
                                      if r["status"] in SIGNATURE_STATUSES]
+        record["warningsAtRef"] = [_finding(r) for r in checked.get("warnings") or []]
         record["hardReferences"] = derived["references"]
+        record["referencesByRoot"] = checked.get("references_by_root") or {}
         record["callSites"] = derived["call_sites"]
         record["note"] = derived["note"] or checked["note"] or None
         record["derived"] = _derived(derived)
@@ -320,11 +323,13 @@ def _blank(entry):
         "pythonFiles": 0,
         "unparseable": [],
         "hardReferences": 0,
+        "referencesByRoot": {},
         "callSites": 0,
         "derived": None,
         "verdictAtRef": None,
         "removedAtRef": [],
         "unbindableAtRef": [],
+        "warningsAtRef": [],
         "breaksAtRef": False,
         "agreement": REGISTRY_SILENT,
         "disagreement": None,
@@ -473,6 +478,7 @@ def _board(state):
             "analysed": len(analysed),
             "skipped": len(packs) - len(analysed),
             "breaksAtRef": sum(1 for p in analysed if p["breaksAtRef"]),
+            "v3LatestWarnings": sum(len(p.get("warningsAtRef") or []) for p in analysed),
             "registryDeclared": sum(
                 1 for p in analysed if p["registry"]["supportedComfyuiVersion"]),
             "derivedHere": sum(1 for p in analysed if p["derived"]),
@@ -500,6 +506,7 @@ def render_markdown(board):
     skipped = [p for p in board["packs"] if p["status"] == SKIPPED]
     ordered = board_order(analysed)
     breaking = [p for p in ordered if p["breaksAtRef"]]
+    v3_latest = [p for p in ordered if p.get("warningsAtRef")]
     disputed = [p for p in ordered if p["agreement"] == DISAGREE]
 
     out = [
@@ -552,10 +559,19 @@ def render_markdown(board):
     if disputed:
         out += ["## Where the registry and this tool disagree", "",
                 "Neither side is corrected here. The declared range is what the publisher "
-                "committed to, the derived one is what the pack's `comfy.*` usage needs.", ""]
+                "committed to, the derived one is what the pack's ComfyUI core usage needs.", ""]
         for p in disputed:
             out.append("- %s %s: %s" % (_cell(p["id"]), _cell(p["version"]),
                                         _cell(p["disagreement"])))
+        out.append("")
+
+    if v3_latest:
+        out += ["## V3 `comfy_api.latest` warnings", "",
+                "Direct non-test imports of `comfy_api.latest` receive upstream breaking changes "
+                "without notice; pinning `comfy_api.v0_0_2` avoids unannounced shifts.", ""]
+        for p in v3_latest:
+            locs = ", ".join("`%s:%s`" % (w["file"], w["line"]) for w in p["warningsAtRef"])
+            out.append("- %s %s: %s" % (_cell(p["id"]), _cell(p["version"]), locs))
         out.append("")
 
     if skipped:

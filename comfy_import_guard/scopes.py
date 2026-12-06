@@ -9,6 +9,12 @@ import ast
 from .signature import ParamSpec
 
 
+CORE_PACKAGE_PREFIXES = ("comfy", "comfy_api", "comfy_execution", "comfy_extras")
+CORE_TOP_MODULES = ("folder_paths", "execution", "server", "nodes")
+CORE_ROOTS = CORE_PACKAGE_PREFIXES + CORE_TOP_MODULES
+VENDORED_CORE_ROOTS = ("comfy", "comfy_api")
+
+
 class _Scope:
     def __init__(self, parent=None, kind="module"):
         self.parent = parent
@@ -24,7 +30,8 @@ class _Scope:
 
 
 class ScopeIndex(ast.NodeVisitor):
-    def __init__(self, tree):
+    def __init__(self, tree, roots=CORE_ROOTS):
+        self.roots = CORE_ROOTS if roots is None else tuple(roots)
         self.scope = _Scope()
         self.scopes = [self.scope]
         self.by_node = {}
@@ -134,7 +141,7 @@ class ScopeIndex(ast.NodeVisitor):
     def visit_Import(self, node):
         for alias in node.names:
             path = alias.name if alias.asname else alias.name.split(".")[0]
-            binding = ("path", path) if _is_comfy(alias.name) else None
+            binding = ("path", path) if _is_core_module(alias.name, self.roots) else None
             self.scope.bind(alias.asname or path, binding)
 
     def visit_ImportFrom(self, node):
@@ -143,7 +150,11 @@ class ScopeIndex(ast.NodeVisitor):
                 self.scope.wildcard = True
                 continue
             path = "%s.%s" % (node.module, alias.name)
-            binding = ("path", path) if not node.level and node.module and _is_comfy(node.module) else None
+            binding = (
+                ("path", path)
+                if not node.level and node.module and _is_core_module(node.module, self.roots)
+                else None
+            )
             self.scope.bind(alias.asname or alias.name, binding)
 
     def visit_Assign(self, node):
@@ -307,5 +318,21 @@ class ScopeIndex(ast.NodeVisitor):
     visit_GeneratorExp = visit_ListComp
 
 
-def _is_comfy(dotted):
-    return dotted == "comfy" or dotted.startswith("comfy.")
+def _is_core_module(dotted, roots=CORE_ROOTS):
+    """True when ``dotted`` falls under one of the tracked ComfyUI core roots."""
+    if not dotted:
+        return False
+    return dotted.split(".", 1)[0] in roots
+
+
+def attr_parts(node):
+    """Unwind ``a.b.c`` into ``("a", ("b", "c"))``, or None for non-Name roots."""
+    parts = []
+    cur = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if not isinstance(cur, ast.Name):
+        return None
+    parts.reverse()
+    return cur.id, tuple(parts)
