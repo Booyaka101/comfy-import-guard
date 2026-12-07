@@ -1,32 +1,42 @@
-"""Attribute a missing ``comfy.*`` symbol to the commit and PR that removed it."""
+"""Attribute a missing ComfyUI core symbol to the commit and PR that removed it."""
 
 import re
 
 from .errors import BadInputError
+from .extract import ATTR, Reference
 from .resolve import Resolver, exported_names
-from .signature import spec_from_source
+from .scopes import CORE_ROOTS, _is_core_module
+from .signature import FOUND, SignatureResolver, spec_from_source
 from .version import sort_tags
 
 PR_RE = re.compile(r"\(#(\d+)\)\s*$")
 
 
 def split_dotted(repo, dotted, ref="origin/master"):
-    """Split ``comfy.a.b.Symbol`` into (module, symbol) using the real tree.
+    """Split ``<core>.a.b.Symbol`` into (module, symbol) using the real tree.
 
-    Tries the longest module prefix that exists at ``ref``; falls back to the
-    longest prefix that has ever existed, because the whole point of ``blame``
-    is that things get deleted.
+    Tries the longest module prefix that exists at ``ref`` (following
+    package re-exports when the dotted path crosses an alias such as
+    ``comfy_api.v0_0_2.io.Schema``); falls back to the longest prefix that has
+    ever existed, because the whole point of ``blame`` is that things get
+    deleted.
     """
-    if not dotted.startswith("comfy."):
+    if not _is_core_module(dotted):
         raise BadInputError(
-            "Expected a dotted path into ComfyUI internals, e.g. "
-            "comfy.ldm.minimax.model.time_shift_slope (got %r)." % dotted
+            "Expected a dotted path into ComfyUI core (%s), e.g. "
+            "comfy.ldm.minimax.model.time_shift_slope or server.PromptServer (got %r)."
+            % (", ".join(CORE_ROOTS), dotted)
         )
     parts = dotted.split(".")
     if len(parts) < 2:
         raise BadInputError("%r has no symbol part." % dotted)
 
     resolver = Resolver(repo, ref)
+    if len(parts) > 2:
+        res = resolver.resolve(Reference(".".join(parts[:-1]), parts[-1], "<blame>", 1, ATTR))
+        if res.module and resolver.module_source(res.module)[0] is not None and res.symbol:
+            return res.module, res.symbol, resolver
+
     for i in range(len(parts) - 1, 0, -1):
         # A bare directory is not blameable; require a real .py to attribute to.
         if resolver.module_source(".".join(parts[:i]))[0] is not None:
@@ -46,18 +56,22 @@ def split_dotted(repo, dotted, ref="origin/master"):
 
 
 def split_signature_target(repo, dotted, ref="origin/master"):
-    """Split ``comfy.a.b.Class.method`` into (module, qualname) using the tree.
+    """Split ``<core>.a.b.Class.method`` into (module, qualname) using the tree.
 
     Unlike ``split_dotted`` this keeps every part after the module, because a
     signature lookup needs ``Class.method``, not just ``Class``.
     """
-    if not dotted.startswith("comfy."):
+    if not _is_core_module(dotted):
         raise BadInputError(
-            "Expected a dotted path into ComfyUI internals, e.g. "
-            "comfy.lora.calculate_weight (got %r)." % dotted
+            "Expected a dotted path into ComfyUI core (%s), e.g. "
+            "comfy.lora.calculate_weight or folder_paths.get_filename_list (got %r)."
+            % (", ".join(CORE_ROOTS), dotted)
         )
     parts = dotted.split(".")
     resolver = Resolver(repo, ref)
+    lk = SignatureResolver(resolver).lookup(dotted)
+    if lk.status == FOUND and lk.module and lk.qualname:
+        return lk.module, lk.qualname
     for i in range(len(parts) - 1, 0, -1):
         if resolver.module_source(".".join(parts[:i]))[0] is not None:
             return ".".join(parts[:i]), ".".join(parts[i:])

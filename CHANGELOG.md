@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.5.0 - 2026-12-07
+
+- Expand AST extraction, symbol resolution, signature checks, `blame`,
+  `derive-requires`, and `crawl` from `comfy.*` to all ComfyUI core roots:
+  `comfy`, `comfy_api`, `comfy_execution`, `comfy_extras`, `folder_paths`,
+  `execution`, `server`, and `nodes`.
+- Disambiguate pack-local shadows (`server.py`/`server/`, `nodes.py`/`nodes/`,
+  `execution.py`/`execution/`, `folder_paths.py`/`folder_paths/`) and ignore
+  relative imports (`from . import server`) so local helper modules do not
+  trigger false positives. Skip packs that vendor `comfy/` or `comfy_api/`
+  independently.
+- Follow explicit re-exports (`from .sub import ...`, `from pkg import ...`,
+  and internal `*` re-exports honoring static `__all__`) conservatively across
+  core modules and `__init__.py`, including `comfy_api.v0_0_2` aliases
+  (`ComfyExtension`, `io.Schema`, `io.NodeOutput`) across tags since `v0.3.48`.
+  Missing core re-export targets fail with `MODULE_MISSING`, while modules
+  exposing `def __getattr__` resolve unknown attributes as `UNRESOLVABLE`.
+- Extend signature checking and `blame --param` through re-exports (including
+  matching conditional branches and nested class aliases) and plain base-less
+  `@dataclass` definitions (supporting `io.Schema(...)` parameter binding).
+- Add non-fatal `V3_LATEST_API` (`WARN`) diagnostics in terminal summaries and
+  JSON output (`warnings`, `v3_latest_warnings`, crawl `warningsAtRef`,
+  `v3LatestWarnings`, and `board.md`) when non-test pack files import
+  `comfy_api.latest` directly instead of versioned `comfy_api.v0_0_2`.
+- Add `--roots` on `check`, `derive-requires`, and `crawl`, add per-root counts
+  (`references_by_root`, crawl `referencesByRoot`) and `local_modules` metadata,
+  and derive `requires-comfyui` floors for `comfy_api` and `comfy_execution`.
+
 ## 1.4.0 - 2026-11-02
 
 - Harden scope tracking against wildcard imports and resolve `global`/`nonlocal`

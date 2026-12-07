@@ -4,17 +4,21 @@
 
 Predicts which of your ComfyUI custom-node packs will die on the next `git pull`,
 and names the commit and PR that killed them. Catches both failure shapes:
-the ImportError from a removed `comfy.*` symbol, and the TypeError from a call
-or monkeypatch whose parameter list no longer matches upstream.
+the ImportError from a removed ComfyUI core symbol (`comfy.*`, `comfy_api.*`,
+`comfy_execution.*`, `comfy_extras.*`, `folder_paths`, `execution`, `server`,
+`nodes`), and the TypeError from a call or monkeypatch whose parameter list no
+longer matches upstream. Also warns when a V3 pack imports `comfy_api.latest`
+directly outside tests instead of pinning a versioned `comfy_api.v0_0_2`
+contract.
 
 Zero third-party dependencies. It has to load inside a ComfyUI whose other packs
 are already broken, so it uses nothing but the standard library and `git`.
 
 ## The problem
 
-ComfyUI's `comfy.*` modules are internal. There is no deprecation policy, no
+ComfyUI's core modules (`comfy.*` and the unversioned host modules) have no deprecation policy, no
 `__all__`, no shim. Packs import from them anyway, because there is no other way
-to hook the sampler or patch a model. So a refactor lands and a pack stops loading:
+to hook the sampler, register server routes, or patch a model. So a refactor lands and a pack stops loading:
 
 ```
 ImportError: cannot import name 'precompute_freqs_cis' from 'comfy.ldm.lightricks.model'
@@ -89,7 +93,7 @@ comfy-import-guard check
   target  : origin/master (bd34f338a)
 
 [ok] comfyui_controlnet_aux  SAFE
-     667 python file(s), 86 comfy.* reference(s)
+     667 python file(s), 86 core reference(s)
 
 1 pack(s): 0 will break, 1 safe, 0 warn, 0 skipped; 0 breaking reference(s)
 ```
@@ -137,7 +141,18 @@ could not be fully resolved statically, is often worth fixing before it
 becomes a break.
 
 `--target` takes any ref: a tag (`v0.31.0`), a sha, or `origin/master` (default).
-Check what a specific update will do to you before you take it.
+Check what a specific update will do to you before you take it. Pass `--roots`
+to narrow checks to a comma-separated subset of ComfyUI core roots (`comfy`,
+`comfy_api`, `comfy_execution`, `comfy_extras`, `folder_paths`, `execution`,
+`server`, `nodes`).
+
+Packs that import `comfy_api.latest` in non-test files emit a `LATEST`
+(`V3_LATEST_API`) warning under `WARN`, citing ComfyUI's V3 migration warning
+that `latest` receives breaking changes without notice (use a versioned module
+such as `comfy_api.v0_0_2` instead). Packs that define their own top-level
+`server.py`, `nodes.py`, `execution.py`, or `folder_paths.py` (or package
+directories), or use relative imports like `from . import server`, keep those
+local imports separate from ComfyUI core.
 
 ### Signature checks
 
@@ -429,6 +444,7 @@ returns `{"ok": false, "hint": "..."}` telling you which command to run once.
 | `--comfy-dir` | ComfyUI install root, or a `custom_nodes` directory directly |
 | `--target` | ref to resolve against (tag, sha, `origin/master`) |
 | `--pack NAME` | check only these packs (repeatable) |
+| `--roots ROOTS` | limit tracking on `check`, `derive-requires`, and `crawl` to comma-separated core roots |
 | `--param NAME` | on `blame`: attribute a parameter of the symbol instead of the symbol |
 | `--cache-dir` | where the ComfyUI clone lives |
 | `--ledger` | alternate `ledger.json` |
@@ -452,30 +468,36 @@ Global flags work before or after the subcommand.
 | --- | --- |
 | `SAFE` | every reference resolves and every checkable call binds at the target ref |
 | `WILL BREAK` | an unguarded reference is gone (`MISSING`), or a call cannot bind (`BADCALL`); exit code 1 |
-| `WARN` | only guarded (`try/except`) references fail, a monkeypatch is behind the upstream signature (`SIGDRIFT`), a call is a version shim (`SHIM`), or something could not be resolved statically |
-| `SKIPPED` | the pack vendors its own `comfy/` package, so it resolves pack-locally |
+| `WARN` | only guarded (`try/except`) references fail, a monkeypatch is behind the upstream signature (`SIGDRIFT`), a call is a version shim (`SHIM`), a non-test file imports `comfy_api.latest` (`V3_LATEST_API`), or something could not be resolved statically |
+| `SKIPPED` | the pack vendors its own `comfy/` or `comfy_api/` package, so it resolves pack-locally |
 
 ## How it works
 
-1. `ast.walk` every `.py` in each pack. Collect `from comfy.… import x`, plain
-   `import comfy.x.y as z` plus attribute chains rooted at those aliases, and
-   `getattr(comfy.x, "literal")`. Also collect every direct call into those
-   chains (positional count, keyword names, `*`/`**` spreads) and every
-   monkeypatch assignment whose replacement is a function or lambda defined in
-   the same file.
-2. `git show <ref>:comfy/…/model.py` for each referenced module, parse it, and
-   build the set of names bound at module scope. Existence probing does not
-   spawn git per file: one cached `git ls-tree -r` listing per ref answers
-   every "is there a module here" question for that ref as a set lookup, so
-   a check costs one listing plus one read per module it actually opens.
-3. Anything referenced but not bound is a break. `git log -S'\bsymbol\b'
+1. Check each pack for vendored `comfy/` or `comfy_api/` packages (`SKIPPED`) and
+   pack-local modules (`server`, `nodes`, `execution`, `folder_paths`) that
+   shadow core top-level names.
+2. `ast.walk` every `.py` in each pack. Collect `from <core> import x`, plain
+   `import <core>.x as z` plus attribute chains rooted at those aliases, and
+   `getattr(<core>, "literal")` across `comfy`, `comfy_api`, `comfy_execution`,
+   `comfy_extras`, `folder_paths`, `execution`, `server`, and `nodes`, while
+   ignoring relative imports (`from . import server`). Also collect every direct
+   call into those chains (positional count, keyword names, `*`/`**` spreads)
+   and every monkeypatch assignment whose replacement is a function or lambda
+   defined in the same file.
+3. `git show <ref>:<module>` for each referenced module, parse it, and build the
+   set of names bound at module scope, conservatively following explicit static
+   re-exports (`from .sub import ...`, `from pkg import ...`, and internal `*`
+   re-exports) while treating dynamic `def __getattr__` modules as
+   `UNRESOLVABLE`. Existence probing uses one cached `git ls-tree -r` listing per
+   ref, so a check costs one listing plus one read per module it actually opens.
+4. Anything referenced but not bound is a break. `git log -S'\bsymbol\b'
    --pickaxe-regex` finds the commit that changed it; `git tag --contains` turns
    that into a release boundary.
-4. For call sites and monkeypatches, resolve the real parameter list at the
-   ref (through one class level, so `WanAttentionBlock.forward` works, and
-   against `__init__` when the target is a class), try to bind the call
-   against it, and diff the replacement's parameters against it. The same
-   pickaxe walk then names the commit where the signature changed.
+5. For call sites and monkeypatches, resolve the real parameter list at the
+   ref (following re-exports, through one class level, and against `__init__`
+   or plain base-less `@dataclass` fields when the target is a class), try to
+   bind the call against it, and diff the replacement's parameters against it.
+   The same pickaxe walk then names the commit where the signature changed.
 
 Only the public ComfyUI git repository is used. No API, no token, no account.
 
@@ -483,7 +505,8 @@ Only the public ComfyUI git repository is used. No API, no token, no account.
 
 - **Static only.** It never imports a pack and never runs one. A pack that
   builds an import name at runtime out of non-literal strings is invisible to it.
-- **`from comfy.x import *`** is reported as unresolvable, not guessed.
+- **`from <core>.x import *`** is reported as unresolvable, not guessed,
+  except internal star re-exports resolved across ComfyUI's own source.
 - **Attribute chains are best-effort.** `comfy.samplers.KSampler.SAMPLERS`
   is checked as far as `KSampler`; class internals are not tracked.
 - **Bindings are lexical, not execution-flow analysis.** References, calls and
@@ -503,9 +526,10 @@ Only the public ComfyUI git repository is used. No API, no token, no account.
 - **Signature checks cover parameter lists, not behaviour.** A changed return
   type, a changed default value, or changed semantics behind an unchanged
   parameter list are all still invisible. Calls that spread `*args`/`**kwargs`,
-  decorated targets or replacements, `functools.partial`, re-exported names and
-  calls on instances (rather than through the module or class) are deliberately
-  silent: a wrong TypeError prediction is worse than a missed one.
+  decorated targets or replacements (except plain base-less `@dataclass`
+  classes), `functools.partial`, dynamic `__getattr__` targets, and calls on
+  instances (rather than through the module or class) are deliberately silent:
+  a wrong TypeError prediction is worse than a missed one.
 - **Files this interpreter cannot parse are counted and printed**, never
   silently skipped. If you see `UNPARSED`, the pack uses syntax newer than your
   Python and that file was not analysed.
@@ -528,7 +552,7 @@ pip install pytest
 python -m pytest tests -q
 ```
 
-234 tests. They assert against live public ComfyUI history rather than recorded
+308 tests (on Python 3.11: 304 passed, 4 Python 3.12+ syntax tests skipped). They assert against live public ComfyUI history rather than recorded
 fixtures: the real commits `f2b002372` and `bdcb886a4`, the real tags
 `v0.7.0`/`v0.8.0` and `v0.30.2`/`v0.31.0`, the real parameter additions behind
 issues #5355 and #12134 (`c26ca2720` and `0d720e436`), and the real

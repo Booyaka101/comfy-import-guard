@@ -1,5 +1,7 @@
-"""Static extraction of every reference a custom-node pack makes into ``comfy.*``.
+"""Static extraction of every reference a custom-node pack makes into ComfyUI core.
 
+Covers ``comfy.*``, ``comfy_api.*``, ``comfy_execution.*``, ``comfy_extras.*``
+and top-level core modules ``folder_paths``, ``execution``, ``server``, ``nodes``.
 Everything here is pure ``ast``. A text search would be wrong in both
 directions: it misses aliased attribute access and it reports a name as present
 when the only remaining occurrence is a private class method.
@@ -12,8 +14,15 @@ import zipfile
 from dataclasses import dataclass, field
 
 from .errors import BadInputError
+from .scopes import (
+    CORE_ROOTS,
+    CORE_TOP_MODULES,
+    VENDORED_CORE_ROOTS,
+    ScopeIndex,
+    _is_core_module,
+    attr_parts,
+)
 from .signature import ParamSpec, name_of
-from .scopes import ScopeIndex, _is_comfy
 
 SKIP_DIRS = {
     "__pycache__",
@@ -72,10 +81,14 @@ class Reference:
     def dotted(self):
         return self.module if not self.symbol else "%s.%s" % (self.module, self.symbol)
 
+    @property
+    def root(self):
+        return self.module.split(".", 1)[0]
+
 
 @dataclass(frozen=True)
 class CallSite:
-    """A direct call into comfy.*: enough shape to try binding it upstream."""
+    """A direct call into ComfyUI core: enough shape to try binding it upstream."""
 
     dotted: str
     file: str
@@ -86,16 +99,24 @@ class CallSite:
     star_kwargs: bool       # **kw spread at the call
     soft: bool = False
 
+    @property
+    def root(self):
+        return self.dotted.split(".", 1)[0]
+
 
 @dataclass(frozen=True)
 class Monkeypatch:
-    """An assignment that replaces a comfy.* callable with a local function."""
+    """An assignment that replaces a ComfyUI core callable with a local function."""
 
-    dotted: str             # the comfy target being replaced
+    dotted: str             # the core target being replaced
     file: str
     lineno: int
     replacement: ParamSpec  # the replacement's own parameter list
     soft: bool = False
+
+    @property
+    def root(self):
+        return self.dotted.split(".", 1)[0]
 
 
 @dataclass
@@ -107,6 +128,9 @@ class PackScan:
     monkeypatches: list = field(default_factory=list)
     unparseable: list = field(default_factory=list)   # (relpath, message)
     vendored_comfy: bool = False
+    vendored_roots: tuple = ()
+    local_modules: tuple = ()
+    roots: tuple = CORE_ROOTS
     python_files: int = 0
 
 
@@ -124,12 +148,21 @@ def iter_python_files(root):
                 yield os.path.join(dirpath, fn)
 
 
-def has_vendored_comfy(pack_dir):
-    """A pack shipping its own ``comfy/`` resolves against that, not ComfyUI."""
-    p = os.path.join(pack_dir, "comfy")
-    if os.path.isdir(p) and os.path.exists(os.path.join(p, "__init__.py")):
+def _dir_has_module(pack_dir, name):
+    """True when ``pack_dir`` defines a top-level ``name.py`` or ``name/`` Python tree."""
+    if os.path.isfile(os.path.join(pack_dir, name + ".py")):
         return True
-    return os.path.isfile(os.path.join(pack_dir, "comfy.py"))
+    sub = os.path.join(pack_dir, name)
+    if not os.path.isdir(sub):
+        return False
+    if os.path.exists(os.path.join(sub, "__init__.py")):
+        return True
+    return any(True for _ in iter_python_files(sub))
+
+
+def has_vendored_comfy(pack_dir):
+    """A pack shipping its own ``comfy/`` or ``comfy_api/`` resolves pack-locally."""
+    return any(_dir_has_module(pack_dir, root) for root in VENDORED_CORE_ROOTS)
 
 
 class PackSource:
@@ -150,8 +183,16 @@ class PackSource:
         """Yield ``(posix relpath, read)``; ``read()`` gives bytes or raises OSError."""
         raise NotImplementedError
 
+    def vendored_core(self):
+        """Tuple of vendored core root names shipped inside this pack."""
+        return ()
+
+    def local_modules(self):
+        """Tuple of top-level module names shadowed by pack-local files/packages."""
+        return ()
+
     def has_vendored_comfy(self):
-        raise NotImplementedError
+        return bool(self.vendored_core())
 
     def close(self):
         pass
@@ -181,8 +222,11 @@ class DirectorySource(PackSource):
             rel = os.path.relpath(path, self.path).replace(os.sep, "/")
             yield rel, functools.partial(_read_bytes, path)
 
-    def has_vendored_comfy(self):
-        return has_vendored_comfy(self.path)
+    def vendored_core(self):
+        return tuple(r for r in VENDORED_CORE_ROOTS if _dir_has_module(self.path, r))
+
+    def local_modules(self):
+        return tuple(m for m in CORE_TOP_MODULES if _dir_has_module(self.path, m))
 
 
 def _read_bytes(path):
@@ -233,8 +277,16 @@ class ZipSource(PackSource):
         for rel in sorted(self._members):
             yield rel, functools.partial(self._read_member, rel)
 
-    def has_vendored_comfy(self):
-        return "comfy/__init__.py" in self._members or "comfy.py" in self._members
+    def _zip_has_module(self, name):
+        return name + ".py" in self._members or any(
+            rel.startswith(name + "/") for rel in self._members
+        )
+
+    def vendored_core(self):
+        return tuple(r for r in VENDORED_CORE_ROOTS if self._zip_has_module(r))
+
+    def local_modules(self):
+        return tuple(m for m in CORE_TOP_MODULES if self._zip_has_module(m))
 
     def close(self):
         self._zip.close()
@@ -251,17 +303,26 @@ class ZipSource(PackSource):
             raise OSError("corrupt or unreadable zip member: %s" % exc)
 
 
-def scan_pack(pack, name=None):
-    """Extract every comfy.* reference in one custom-node pack.
+def scan_pack(pack, name=None, roots=None):
+    """Extract every ComfyUI core reference in one custom-node pack.
 
     ``pack`` is a directory path, or a ``PackSource`` when the caller holds the
     pack in another shape. ``name`` is ignored for a source, which names itself.
     """
     source = pack if isinstance(pack, PackSource) else DirectorySource(pack, name)
-    scan = PackScan(name=source.name, path=source.path)
-    if source.has_vendored_comfy():
+    requested_roots = CORE_ROOTS if roots is None else tuple(roots)
+    scan = PackScan(name=source.name, path=source.path, roots=requested_roots)
+    vendored = tuple(r for r in source.vendored_core() if r in requested_roots)
+    if not vendored and roots is None and source.has_vendored_comfy():
+        vendored = ("comfy",)
+    if vendored:
         scan.vendored_comfy = True
+        scan.vendored_roots = vendored
         return scan
+    local_mods = tuple(m for m in source.local_modules() if m in requested_roots)
+    effective_roots = tuple(r for r in requested_roots if r not in local_mods)
+    scan.local_modules = local_mods
+    scan.roots = effective_roots
     for rel, read in source.iter_sources():
         scan.python_files += 1
         try:
@@ -277,33 +338,33 @@ def scan_pack(pack, name=None):
         except ValueError as exc:  # null bytes, absurd nesting
             scan.unparseable.append((rel, str(exc)))
             continue
-        scan.references.extend(extract_references(tree, rel))
-        calls, patches = extract_calls(tree, rel)
+        scan.references.extend(extract_references(tree, rel, roots=effective_roots))
+        calls, patches = extract_calls(tree, rel, roots=effective_roots)
         scan.call_sites.extend(calls)
         scan.monkeypatches.extend(patches)
     scan.references = _dedupe(scan.references)
     return scan
 
 
-def extract_references(tree, filename):
-    """All comfy.* references in one parsed module."""
+def extract_references(tree, filename, roots=CORE_ROOTS):
+    """All ComfyUI core references in one parsed module."""
     soft = _soft_line_ranges(tree)
-    scopes = ScopeIndex(tree)
+    scopes = ScopeIndex(tree, roots=roots)
     refs = []
-    refs.extend(_import_refs(tree, filename, soft))
-    refs.extend(_attribute_refs(tree, filename, scopes, soft))
+    refs.extend(_import_refs(tree, filename, soft, roots=roots))
+    refs.extend(_attribute_refs(tree, filename, scopes, soft, roots=roots))
     return refs
 
 
-def extract_calls(tree, filename):
-    """Call sites into comfy.* and monkeypatches over comfy.* in one module.
+def extract_calls(tree, filename, roots=CORE_ROOTS):
+    """Call sites into ComfyUI core and monkeypatches over it in one module.
 
     Kept apart from ``extract_references``: a call site needs the argument
     shape and a monkeypatch needs the replacement's parameter list, neither of
     which fits the Reference model.
     """
     soft = _soft_line_ranges(tree, CALL_SOFT_EXCEPTIONS)
-    scopes = ScopeIndex(tree)
+    scopes = ScopeIndex(tree, roots=roots)
     calls = []
     patches = []
     for node in ast.walk(tree):
@@ -311,16 +372,16 @@ def extract_calls(tree, filename):
             continue
         aliases, defs = scopes.maps(node)
         if isinstance(node, ast.Assign):
-            patches.extend(_patches_from_assign(node, aliases, defs, filename, soft))
+            patches.extend(_patches_from_assign(node, aliases, defs, filename, soft, roots=roots))
         elif isinstance(node, ast.Call):
             if _is_getattr(node) and scopes.is_builtin(node, "getattr"):
                 continue
             if _is_setattr(node) and scopes.is_builtin(node, "setattr"):
-                patch = _patch_from_setattr(node, aliases, defs, filename, soft)
+                patch = _patch_from_setattr(node, aliases, defs, filename, soft, roots=roots)
                 if patch:
                     patches.append(patch)
                 continue
-            dotted = _chain(node.func, aliases)
+            dotted = _chain(node.func, aliases, roots=roots)
             if not dotted or len(dotted.split(".")) < 2:
                 continue
             calls.append(CallSite(
@@ -368,11 +429,11 @@ def _handler_is_soft(handler, exceptions=SOFT_EXCEPTIONS):
     return any(n in exceptions for n in names if n)
 
 
-def _import_refs(tree, filename, soft):
+def _import_refs(tree, filename, soft, roots=CORE_ROOTS):
     refs = []
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
-            if node.level or not node.module or not _is_comfy(node.module):
+            if node.level or not node.module or not _is_core_module(node.module, roots):
                 continue
             s = _is_soft(node.lineno, soft)
             for a in node.names:
@@ -383,13 +444,13 @@ def _import_refs(tree, filename, soft):
         elif isinstance(node, ast.Import):
             s = _is_soft(node.lineno, soft)
             for a in node.names:
-                if _is_comfy(a.name):
+                if _is_core_module(a.name, roots):
                     refs.append(Reference(a.name, "", filename, node.lineno, MODULE, s))
     return refs
 
 
-def _attribute_refs(tree, filename, scopes, soft):
-    """Outermost attribute chains rooted at a comfy alias, plus getattr()."""
+def _attribute_refs(tree, filename, scopes, soft, roots=CORE_ROOTS):
+    """Outermost attribute chains rooted at a core alias, plus getattr()."""
     inner = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Attribute):
@@ -402,7 +463,7 @@ def _attribute_refs(tree, filename, scopes, soft):
         aliases, _ = scopes.maps(node)
         if (isinstance(node, ast.Call) and _is_getattr(node) and
                 scopes.is_builtin(node, "getattr") and len(node.args) >= 2):
-            dotted = _chain(node.args[0], aliases)
+            dotted = _chain(node.args[0], aliases, roots=roots)
             target = node.args[1]
             if dotted and isinstance(target, ast.Constant) and isinstance(target.value, str):
                 refs.append(
@@ -412,7 +473,7 @@ def _attribute_refs(tree, filename, scopes, soft):
             continue
         if not isinstance(node, ast.Attribute) or id(node) in inner:
             continue
-        dotted = _chain(node, aliases)
+        dotted = _chain(node, aliases, roots=roots)
         if not dotted:
             continue
         parts = dotted.split(".")
@@ -433,28 +494,28 @@ def _is_setattr(call):
     return isinstance(call.func, ast.Name) and call.func.id == "setattr"
 
 
-def _patches_from_assign(node, aliases, defs, filename, soft):
-    """``comfy.x.y = fn`` where fn's parameter list is knowable in this file."""
+def _patches_from_assign(node, aliases, defs, filename, soft, roots=CORE_ROOTS):
+    """``<core>.x.y = fn`` where fn's parameter list is knowable in this file."""
     spec = _replacement_spec(node.value, defs)
     if spec is None:
         return
     for target in node.targets:
         if not isinstance(target, ast.Attribute):
             continue
-        dotted = _chain(target, aliases)
+        dotted = _chain(target, aliases, roots=roots)
         if dotted and len(dotted.split(".")) >= 2:
             yield Monkeypatch(dotted, filename, node.lineno, spec,
                               _is_soft(node.lineno, soft))
 
 
-def _patch_from_setattr(call, aliases, defs, filename, soft):
-    """``setattr(comfy.x, "y", fn)`` with a literal name."""
+def _patch_from_setattr(call, aliases, defs, filename, soft, roots=CORE_ROOTS):
+    """``setattr(<core>.x, "y", fn)`` with a literal name."""
     if len(call.args) != 3:
         return None
-    base = _chain(call.args[0], aliases) if isinstance(call.args[0], ast.Attribute) else (
+    base = _chain(call.args[0], aliases, roots=roots) if isinstance(call.args[0], ast.Attribute) else (
         aliases.get(call.args[0].id) if isinstance(call.args[0], ast.Name) else None)
     name = call.args[1]
-    if not base or not _is_comfy(base):
+    if not base or not _is_core_module(base, roots):
         return None
     if not (isinstance(name, ast.Constant) and isinstance(name.value, str)):
         return None
@@ -479,22 +540,16 @@ def _replacement_spec(value, defs):
     return None
 
 
-def _chain(node, aliases):
-    """Expand an attribute chain to a comfy dotted path, or None."""
-    parts = []
-    cur = node
-    while isinstance(cur, ast.Attribute):
-        parts.append(cur.attr)
-        cur = cur.value
-    if not isinstance(cur, ast.Name):
+def _chain(node, aliases, roots=CORE_ROOTS):
+    """Expand an attribute chain to a ComfyUI core dotted path, or None."""
+    parsed = attr_parts(node)
+    if parsed is None:
         return None
-    root = aliases.get(cur.id)
+    root = aliases.get(parsed[0])
     if root is None:
         return None
-    parts.append(root)
-    parts.reverse()
-    dotted = ".".join(parts)
-    return dotted if _is_comfy(dotted) else None
+    dotted = ".".join((root,) + parsed[1])
+    return dotted if _is_core_module(dotted, roots) else None
 
 
 def _dedupe(refs):

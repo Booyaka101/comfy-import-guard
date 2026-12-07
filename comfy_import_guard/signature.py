@@ -87,6 +87,9 @@ class SignatureLookup:
     detail: str = ""
 
 
+_MAX_REEXPORT_DEPTH = 32
+
+
 class SignatureResolver:
     """Signature lookups against one ref, sharing the Resolver's file cache."""
 
@@ -118,13 +121,96 @@ class SignatureResolver:
                 return SignatureLookup(
                     PARSE_FAILED, module, ".".join(rest),
                     detail="module %s could not be parsed at %s" % (module, self.ref))
-            return lookup_in_tree(tree, module, rest)
+            return self._resolve_in_module(module, rest, set())
         return SignatureLookup(UNRESOLVED, qualname=dotted,
                                detail="no module prefix of %s has source" % dotted)
+
+    def _info(self, module):
+        getter = getattr(self.resolver, "module_info", None)
+        if getter is not None:
+            return getter(module)
+        return None
+
+    def _resolve_in_module(self, module, rest, seen):
+        key = (module, tuple(rest))
+        if key in seen or len(seen) >= _MAX_REEXPORT_DEPTH:
+            return SignatureLookup(UNRESOLVED, module, ".".join(rest),
+                                   detail="cyclic or deep re-export chain")
+        seen = seen | {key}
+        info = self._info(module)
+        if info is None:
+            tree = self._module_tree(module)
+            if tree is None:
+                return SignatureLookup(UNRESOLVED, module, ".".join(rest),
+                                       detail="no module prefix has source")
+            if tree == PARSE_FAILED:
+                return SignatureLookup(
+                    PARSE_FAILED, module, ".".join(rest),
+                    detail="module %s could not be parsed at %s" % (module, self.ref))
+            return lookup_in_tree(tree, module, rest)
+        if info.parse_failed:
+            return SignatureLookup(
+                PARSE_FAILED, module, ".".join(rest),
+                detail="module %s could not be parsed at %s" % (module, self.ref))
+
+        entries = info.reexports.get(rest[0]) or ()
+        if entries:
+            from .resolve import follow_reexport
+            resolved = []
+            for entry in entries:
+                outcome, target_mod, next_rest = follow_reexport(
+                    self.resolver, module, rest, entry
+                )
+                if outcome == "step":
+                    sub_lk = self._resolve_in_module(target_mod, next_rest, seen)
+                    if sub_lk.status == PARSE_FAILED:
+                        return sub_lk
+                    if sub_lk.status == FOUND:
+                        resolved.append(sub_lk)
+                elif outcome == "terminal_mod" and len(rest) == 1 and len(entries) == 1:
+                    return SignatureLookup(UNRESOLVED, module, rest[0],
+                                           detail="%s is a module" % rest[0])
+            if resolved and all(r.spec == resolved[0].spec for r in resolved):
+                return resolved[0]
+            if len(entries) > 1 and resolved:
+                return SignatureLookup(UNRESOLVED, module, ".".join(rest),
+                                       detail="conditional re-exports have differing signatures")
+
+        lookup = lookup_in_tree(info.tree, module, rest)
+        if lookup.status == FOUND:
+            return lookup
+
+        node = _find_def(info.tree.body, rest[0])
+        if isinstance(node, ast.ClassDef) and len(rest) >= 2:
+            alias = _class_attr_alias(node.body, rest[1])
+            if alias is not None:
+                return self._resolve_in_module(module, [alias] + rest[2:], seen)
+
+        if node is None:
+            for star_mod in info.star_imports:
+                if not self.resolver.module_exists(star_mod):
+                    continue
+                star_info = self._info(star_mod)
+                if star_info:
+                    if star_info.all_names is not None:
+                        if rest[0] not in star_info.all_names:
+                            continue
+                    elif rest[0].startswith("_"):
+                        continue
+                sub_lk = self._resolve_in_module(star_mod, rest, seen)
+                if sub_lk.status != UNRESOLVED:
+                    return sub_lk
+
+        return lookup
 
     def _module_tree(self, module):
         if module in self._trees:
             return self._trees[module]
+        info = self._info(module)
+        if info is not None:
+            tree = PARSE_FAILED if info.parse_failed else info.tree
+            self._trees[module] = tree
+            return tree
         src, _ = self.resolver.module_source(module)
         if src is None:
             tree = None
@@ -135,6 +221,135 @@ class SignatureResolver:
                 tree = PARSE_FAILED
         self._trees[module] = tree
         return tree
+
+
+def _class_attr_alias(body, name):
+    """Target name when a class body aliases ``name = other_name``."""
+    found = None
+    for node in body:
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name):
+            if any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
+                found = node.value.id
+    return found
+
+
+_DATACLASS_FLAGS = frozenset({
+    "init", "repr", "eq", "order", "unsafe_hash", "frozen",
+    "match_args", "kw_only", "slots", "weakref_slot",
+})
+
+
+def _dataclass_kw_only(node):
+    """Return default ``kw_only`` bool for a plain ``@dataclass``, or None to bail."""
+    if node.bases or len(node.decorator_list) != 1:
+        return None
+    dec = node.decorator_list[0]
+    call = dec if isinstance(dec, ast.Call) else None
+    target = call.func if call is not None else dec
+    is_dc = (
+        (isinstance(target, ast.Name) and target.id == "dataclass")
+        or (isinstance(target, ast.Attribute) and target.attr == "dataclass"
+            and isinstance(target.value, ast.Name) and target.value.id == "dataclasses")
+    )
+    if not is_dc:
+        return None
+    kw_only = False
+    if call is not None:
+        if call.args:
+            return None
+        for kw in call.keywords:
+            if (kw.arg not in _DATACLASS_FLAGS
+                    or not isinstance(kw.value, ast.Constant)
+                    or not isinstance(kw.value.value, bool)):
+                return None
+            if kw.arg == "init" and not kw.value.value:
+                return None
+            if kw.arg == "kw_only":
+                kw_only = kw.value.value
+    return kw_only
+
+
+def _is_classvar(ann):
+    base = ann.value if isinstance(ann, ast.Subscript) else ann
+    return name_of(base) == "ClassVar"
+
+
+def _field_flags(value, default_kw_only):
+    """Return ``(include, has_default, is_kw_only)``, or None if non-static."""
+    if value is None:
+        return True, False, default_kw_only
+    if isinstance(value, ast.Call):
+        fn = value.func
+        is_field = (
+            (isinstance(fn, ast.Name) and fn.id == "field")
+            or (isinstance(fn, ast.Attribute) and fn.attr == "field"
+                and isinstance(fn.value, ast.Name) and fn.value.id == "dataclasses")
+        )
+        if is_field:
+            if value.args or any(kw.arg is None for kw in value.keywords):
+                return None
+            kw_map = {kw.arg: kw.value for kw in value.keywords}
+            if "init" in kw_map:
+                node = kw_map["init"]
+                if not isinstance(node, ast.Constant) or not isinstance(node.value, bool):
+                    return None
+                if not node.value:
+                    return False, False, default_kw_only
+            kw_only = default_kw_only
+            if "kw_only" in kw_map:
+                node = kw_map["kw_only"]
+                if not isinstance(node, ast.Constant) or not isinstance(node.value, bool):
+                    return None
+                kw_only = node.value
+            has_default = "default" in kw_map or "default_factory" in kw_map
+            return True, has_default, kw_only
+    return True, True, default_kw_only
+
+
+def _dataclass_spec(node):
+    """Synthesize ``__init__`` ``ParamSpec`` for a plain base-less ``@dataclass``."""
+    default_kw_only = _dataclass_kw_only(node)
+    if default_kw_only is None:
+        return None
+    args = []
+    defaults = 0
+    kwonly = []
+    kwonly_req = []
+    for stmt in node.body:
+        if isinstance(stmt, _DEF_BLOCKS):
+            # Conditional fields inside a class body cannot be typed statically.
+            return None
+        if not isinstance(stmt, ast.AnnAssign):
+            continue
+        if not isinstance(stmt.target, ast.Name) or not stmt.simple:
+            return None
+        if _is_classvar(stmt.annotation):
+            continue
+        parsed = _field_flags(stmt.value, default_kw_only)
+        if parsed is None:
+            return None
+        include, has_default, is_kw_only = parsed
+        if not include:
+            continue
+        if is_kw_only:
+            kwonly.append(stmt.target.id)
+            if not has_default:
+                kwonly_req.append(stmt.target.id)
+        else:
+            if defaults and not has_default:
+                return None
+            args.append(stmt.target.id)
+            if has_default:
+                defaults += 1
+    return ParamSpec(
+        posonly=(),
+        args=tuple(args),
+        defaults=defaults,
+        kwonly=tuple(kwonly),
+        kwonly_required=tuple(kwonly_req),
+        vararg=False,
+        kwarg=False,
+    )
 
 
 def lookup_in_tree(tree, module, rest):
@@ -160,11 +375,16 @@ def lookup_in_tree(tree, module, rest):
     # ClassDef
     if len(rest) == 1:
         init = _find_def(node.body, "__init__")
-        if not isinstance(init, (ast.FunctionDef, ast.AsyncFunctionDef)) or init.decorator_list:
-            return SignatureLookup(UNRESOLVED, module, qual,
-                                   detail="class without its own plain __init__")
-        return SignatureLookup(FOUND, module, qual,
-                               ParamSpec.from_arguments(init.args, drop_first=True))
+        if isinstance(init, (ast.FunctionDef, ast.AsyncFunctionDef)) and not init.decorator_list:
+            if not node.decorator_list or _dataclass_kw_only(node) is not None:
+                return SignatureLookup(FOUND, module, qual,
+                                       ParamSpec.from_arguments(init.args, drop_first=True))
+        elif init is None:
+            dc_spec = _dataclass_spec(node)
+            if dc_spec is not None:
+                return SignatureLookup(FOUND, module, qual, dc_spec)
+        return SignatureLookup(UNRESOLVED, module, qual,
+                               detail="class without its own plain __init__")
 
     meth = _find_def(node.body, rest[1])
     if not isinstance(meth, (ast.FunctionDef, ast.AsyncFunctionDef)):

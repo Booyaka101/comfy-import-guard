@@ -17,8 +17,9 @@ from .crawl import BOARD_JSON, BOARD_MD, DEFAULT_LIMIT, DEFAULT_MAX_ZIP_MB, craw
 from .derive import derive_requires
 from .errors import BadInputError, GuardError
 from .ledger import Ledger
-from .report import SAFE, SKIPPED, WARN, WILL_BREAK, check
+from .report import SAFE, SKIPPED, V3_LATEST_API, WARN, WILL_BREAK, check
 from .repo import Repo
+from .scopes import CORE_ROOTS
 
 DEFAULT_TARGET = "origin/master"
 
@@ -42,7 +43,7 @@ def build_parser():
         prog="comfy-import-guard",
         description=(
             "Predict and attribute ComfyUI custom-node import breakage caused by "
-            "removals in comfy.* internals."
+            "removals or signature changes in ComfyUI core modules."
         ),
     )
     p.add_argument("--version", action="version", version="comfy-import-guard %s" % __version__)
@@ -55,12 +56,18 @@ def build_parser():
                            parser_class=lambda **kw: argparse.ArgumentParser(
                                parents=[common], **kw))
 
+    roots_help = (
+        "limit tracking to comma-separated core roots (default: %s)"
+        % ",".join(CORE_ROOTS)
+    )
+
     c = sub.add_parser("check", help="check every pack under a ComfyUI install")
     c.add_argument("--comfy-dir", required=True, help="ComfyUI install root (holds custom_nodes)")
     c.add_argument("--target", default=DEFAULT_TARGET,
                    help="ComfyUI ref to resolve against (default: %s)" % DEFAULT_TARGET)
     c.add_argument("--pack", action="append", dest="packs",
                    help="only check this pack (repeatable)")
+    c.add_argument("--roots", action="append", dest="roots", help=roots_help)
     c.add_argument("--no-update", action="store_true", help="skip git fetch")
     c.add_argument("--no-signatures", action="store_true",
                    help="skip call-site and monkeypatch signature checks")
@@ -68,7 +75,7 @@ def build_parser():
                    help="exit 1 when any pack warns as well, not only when one will break")
 
     b = sub.add_parser("blame", help="name the commit and PR that removed a symbol")
-    b.add_argument("symbol", help="e.g. comfy.ldm.minimax.model.time_shift_slope")
+    b.add_argument("symbol", help="e.g. comfy.ldm.minimax.model.time_shift_slope or server.PromptServer")
     b.add_argument("--param", help="blame a parameter of that symbol instead of the symbol itself")
     b.add_argument("--no-ledger", action="store_true", help="ignore the ledger, always use git")
     b.add_argument("--record", action="store_true", help="write the result back to the ledger")
@@ -76,6 +83,7 @@ def build_parser():
 
     d = sub.add_parser("derive-requires", help="emit a requires-comfyui line for a pack")
     d.add_argument("pack_dir", help="path to one custom-node pack")
+    d.add_argument("--roots", action="append", dest="roots", help=roots_help)
     d.add_argument("--no-update", action="store_true", help="skip git fetch")
     d.add_argument("--no-signatures", action="store_true",
                    help="derive from symbol presence only, ignoring call signatures")
@@ -88,6 +96,7 @@ def build_parser():
                         % DEFAULT_LIMIT)
     w.add_argument("--target", default=DEFAULT_TARGET,
                    help="ComfyUI ref to resolve against (default: %s)" % DEFAULT_TARGET)
+    w.add_argument("--roots", action="append", dest="roots", help=roots_help)
     w.add_argument("--min-downloads", type=int, default=0,
                    help="skip packs the registry reports fewer downloads for")
     w.add_argument("--max-zip-mb", type=float, default=DEFAULT_MAX_ZIP_MB,
@@ -130,11 +139,33 @@ def _keep_output_printable():
             pass
 
 
+def _parse_roots(values):
+    if not values:
+        return None
+    chosen = []
+    for raw in values:
+        for item in raw.split(","):
+            name = item.strip()
+            if not name:
+                continue
+            if name not in CORE_ROOTS:
+                raise BadInputError(
+                    "Unknown core root %r. Choose from: %s."
+                    % (name, ", ".join(CORE_ROOTS))
+                )
+            if name not in chosen:
+                chosen.append(name)
+    if not chosen:
+        raise BadInputError("--roots cannot be empty. Choose from: %s." % ", ".join(CORE_ROOTS))
+    return tuple(chosen)
+
+
 def _dispatch(args):
     repo = Repo(cache_dir=args.cache_dir, offline=args.offline, quiet=args.quiet)
     ledger = Ledger(args.ledger)
 
     if args.command == "check":
+        roots = _parse_roots(args.roots)
         repo.ensure(deep=False)
         if not args.no_update and not args.offline:
             repo.update()
@@ -143,7 +174,8 @@ def _dispatch(args):
                   "results reflect the working tree, not the ref." % repo.path, file=sys.stderr)
         rep = check(repo, args.comfy_dir, args.target, ledger, args.packs,
                     signatures=not args.no_signatures,
-                    log=None if args.quiet else _stderr)
+                    log=None if args.quiet else _stderr,
+                    roots=roots)
         if rep["filter_misses"]:
             print("comfy-import-guard: warning: --pack matched no installed pack: %s"
                   % ", ".join(rep["filter_misses"]), file=sys.stderr)
@@ -181,10 +213,13 @@ def _dispatch(args):
         return 0 if rep.get("removed_in_commit") or rep.get("present_at_head") else 1
 
     if args.command == "derive-requires":
+        roots = _parse_roots(args.roots)
         repo.ensure(deep=True)
         if not args.no_update and not args.offline:
             repo.update()
-        rep = derive_requires(repo, args.pack_dir, signatures=not args.no_signatures)
+        rep = derive_requires(repo, args.pack_dir,
+                              signatures=not args.no_signatures,
+                              roots=roots)
         if args.json:
             print(json.dumps(rep, indent=2))
         else:
@@ -192,6 +227,7 @@ def _dispatch(args):
         return 0 if rep.get("line") else 1
 
     if args.command == "crawl":
+        roots = _parse_roots(args.roots)
         if args.offline:
             raise BadInputError(
                 "crawl reads the Comfy Registry over the network, so --offline cannot "
@@ -204,7 +240,8 @@ def _dispatch(args):
                       max_zip_bytes=int(args.max_zip_mb * 1000 * 1000),
                       min_downloads=args.min_downloads, ledger=ledger,
                       fresh=args.fresh,
-                      log=None if args.quiet else _stderr)
+                      log=None if args.quiet else _stderr,
+                      roots=roots)
         if args.json:
             print(json.dumps(board, indent=2))
         else:
@@ -223,6 +260,12 @@ def _stderr(msg):
 _MARK = {SAFE: "ok", WILL_BREAK: "!!", WARN: "??", SKIPPED: "--"}
 
 
+def _format_ref_counts(by_root):
+    if not by_root:
+        return ""
+    return " (%s)" % ", ".join("%s: %d" % item for item in by_root.items())
+
+
 def _print_check(rep):
     print("comfy-import-guard check")
     print("  install : %s" % rep["custom_nodes"])
@@ -233,8 +276,8 @@ def _print_check(rep):
         print()
     for p in rep["packs"]:
         print("[%s] %s  %s" % (_MARK[p["verdict"]], p["pack"], p["verdict"]))
-        meta = "     %d python file(s), %d comfy.* reference(s)" % (
-            p["python_files"], p["references"])
+        meta = "     %d python file(s), %d core reference(s)%s" % (
+            p["python_files"], p["references"], _format_ref_counts(p.get("references_by_root")))
         print(meta)
         for row in p["breaking"]:
             if row.get("status") == "SIGNATURE":
@@ -262,6 +305,10 @@ def _print_check(rep):
             print("       SIGDRIFT %s  %s:%s" % (row["dotted"], row["file"], row["line"]))
             print("                %s" % row["detail"])
             _print_signature_attribution(row.get("attribution"))
+        for row in p.get("warnings") or []:
+            label = "LATEST" if row.get("status") == V3_LATEST_API else row.get("status", "WARN")
+            print("       %-8s %s  %s:%s" % (label, row["dotted"], row["file"], row["line"]))
+            print("                [%s] %s" % (row["status"], row["detail"]))
         for row in p["soft"]:
             if row.get("status") == "SIGNATURE_SHIM":
                 print("       SHIM     %s  %s:%s" % (
@@ -284,6 +331,8 @@ def _print_check(rep):
         t["packs"], t["will_break"], t["safe"], t["warn"], t["skipped"], t["breaking_symbols"])
     if t.get("signature_drift"):
         line += ", %d signature drift(s)" % t["signature_drift"]
+    if t.get("v3_latest_warnings"):
+        line += ", %d comfy_api.latest warning(s)" % t["v3_latest_warnings"]
     print(line)
     if t["will_break"]:
         print("Run `comfy-import-guard blame <module.Symbol>` for the commit that removed it.")
@@ -357,8 +406,8 @@ def _print_param_blame(rep):
 
 def _print_derive(rep):
     print("derive-requires: %s" % rep["pack"])
-    counts = "  %d python file(s), %d hard comfy.* reference(s)" % (
-        rep["python_files"], rep["references"])
+    counts = "  %d python file(s), %d hard core reference(s)%s" % (
+        rep["python_files"], rep["references"], _format_ref_counts(rep.get("references_by_root")))
     if rep.get("call_sites"):
         counts += ", %d call site(s)" % rep["call_sites"]
     print(counts)

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 from .errors import BadInputError
 from .extract import STAR, scan_pack
+from .report import count_by_root
 from .resolve import Resolver
 from .signature import PARSE_FAILED, SignatureResolver, check_call_sites
 from .version import sort_tags, tag_to_version
@@ -112,17 +113,19 @@ class _Prober:
         return any(p.key == key for p in self.missing_at(tag))
 
 
-def derive_requires(repo, pack_dir, pack_name=None, signatures=True):
-    scan = scan_pack(pack_dir, pack_name)
+def derive_requires(repo, pack_dir, pack_name=None, signatures=True, roots=None):
+    scan = scan_pack(pack_dir, pack_name, roots=roots)
     result = {
         "pack": scan.name,
         "path": scan.path,
         "python_files": scan.python_files,
         "vendored_comfy": scan.vendored_comfy,
+        "local_modules": list(scan.local_modules),
         "unparseable": scan.unparseable,
         "star_imports": sorted({r.module for r in scan.references if r.kind == STAR}),
         "soft_references": sorted({r.dotted for r in scan.references if r.soft}),
         "references": 0,
+        "references_by_root": {},
         "call_sites": 0,
         "floor_tag": None,
         "ceiling_tag": None,
@@ -136,16 +139,19 @@ def derive_requires(repo, pack_dir, pack_name=None, signatures=True):
         "note": None,
     }
     if scan.vendored_comfy:
-        result["note"] = "pack vendors its own comfy/ package; no ComfyUI floor applies"
+        vendored = "/, ".join(scan.vendored_roots) if scan.vendored_roots else "comfy"
+        result["note"] = "pack vendors its own %s/ package; no ComfyUI floor applies" % vendored
         return result
 
     refs = hard_references(scan)
     calls = hard_calls(scan) if signatures else []
     result["references"] = len(refs)
+    result["references_by_root"] = count_by_root(refs)
     result["call_sites"] = len(calls)
     if not refs and not calls:
         result["note"] = (
-            "no comfy.* references found; this pack does not need a requires-comfyui floor"
+            "no comfy.* references (or other core modules) found; "
+            "this pack does not need a requires-comfyui floor"
         )
         return result
 
@@ -190,7 +196,7 @@ def derive_requires(repo, pack_dir, pack_name=None, signatures=True):
 
     if floor_idx > 0:
         result["determined_by"] = sorted(
-            p.label for p in prober.missing_at(tags[floor_idx - 1])
+            {p.label for p in prober.missing_at(tags[floor_idx - 1])}
         )
 
     floor_v = tag_to_version(result["floor_tag"])

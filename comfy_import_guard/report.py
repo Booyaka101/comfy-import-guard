@@ -7,8 +7,9 @@ import os
 
 from .blame import blame_signature
 from .errors import BadInputError
-from .extract import STAR, scan_pack
+from .extract import FROM, MODULE, STAR, scan_pack
 from .resolve import MODULE_MISSING, Resolver
+from .scopes import CORE_ROOTS
 from .signature import (
     FOUND,
     PARSE_FAILED,
@@ -21,8 +22,15 @@ SAFE = "SAFE"
 WILL_BREAK = "WILL BREAK"
 SKIPPED = "SKIPPED"
 WARN = "WARN"
+V3_LATEST_API = "V3_LATEST_API"
 
 IGNORED_DIRS = {"__pycache__", ".git", ".ipynb_checkpoints"}
+_TEST_DIRS = frozenset({"test", "tests", "testing"})
+_V3_LATEST_DETAIL = (
+    "imports comfy_api.latest directly; ComfyUI's V3 migration guide notes that "
+    "comfy_api.latest receives breaking changes without warning "
+    "(pin a versioned API such as comfy_api.v0_0_2 instead)"
+)
 
 
 def find_custom_nodes(comfy_dir):
@@ -59,8 +67,36 @@ def list_packs(custom_nodes):
     return out
 
 
+def _is_test_file(relpath):
+    """True for pack test files so dev-only ``comfy_api.latest`` imports stay quiet."""
+    parts = relpath.replace("\\", "/").lower().split("/")
+    if any(p in _TEST_DIRS for p in parts[:-1]):
+        return True
+    name = parts[-1]
+    return name == "conftest.py" or name.startswith("test_") or name.endswith("_test.py")
+
+
+def _is_latest_api_import(ref):
+    """True when ``ref`` directly imports ``comfy_api.latest`` (not via ``v0_0_2``)."""
+    if ref.kind in (FROM, MODULE, STAR):
+        return (
+            ref.module == "comfy_api.latest"
+            or ref.module.startswith("comfy_api.latest.")
+            or (ref.module == "comfy_api" and ref.symbol == "latest")
+        )
+    return ref.module == "comfy_api" and ref.symbol == "latest"
+
+
+def count_by_root(items):
+    """Count references by core root name in deterministic sorted order."""
+    counts = {}
+    for item in items:
+        counts[item.root] = counts.get(item.root, 0) + 1
+    return dict(sorted(counts.items()))
+
+
 def check(repo, comfy_dir, target="origin/master", ledger=None, packs=None, signatures=True,
-          log=None):
+          log=None, roots=None):
     custom_nodes = find_custom_nodes(comfy_dir)
     entries = [(n, p) for n, p in list_packs(custom_nodes) if not packs or n in set(packs)]
     filter_misses = sorted(set(packs) - {n for n, _ in entries}) if packs else []
@@ -78,21 +114,23 @@ def check(repo, comfy_dir, target="origin/master", ledger=None, packs=None, sign
     resolver = Resolver(repo, target)
     sig = SignatureResolver(resolver) if signatures else None
     blame_cache = {}
+    active_roots = list(CORE_ROOTS if roots is None else roots)
 
     report = {
         "comfy_dir": os.path.abspath(str(comfy_dir)),
         "custom_nodes": custom_nodes,
         "target": target,
         "target_sha": repo.resolve_ref(target),
+        "roots": active_roots,
         "packs": [],
         "filter_misses": filter_misses,
         "totals": {"packs": len(entries), "will_break": 0, "safe": 0,
                    "warn": 0, "skipped": 0, "breaking_symbols": 0,
-                   "signature_drift": 0},
+                   "signature_drift": 0, "v3_latest_warnings": 0},
     }
 
     for i, (name, path) in enumerate(entries, 1):
-        done = check_pack(resolver, name, path, ledger, sig, blame_cache)
+        done = check_pack(resolver, name, path, ledger, sig, blame_cache, roots=roots)
         report["packs"].append(done)
         log("  [%d/%d] %s  %s" % (i, len(entries), name, done["verdict"]))
 
@@ -103,45 +141,68 @@ def check(repo, comfy_dir, target="origin/master", ledger=None, packs=None, sign
         report["totals"][key] += 1
         report["totals"]["breaking_symbols"] += len(p["breaking"])
         report["totals"]["signature_drift"] += len(p["signature_drift"])
+        report["totals"]["v3_latest_warnings"] += len(p["warnings"])
     return report
 
 
-def check_pack(resolver, name, pack, ledger=None, sig=None, blame_cache=None):
+def check_pack(resolver, name, pack, ledger=None, sig=None, blame_cache=None, roots=None):
     """Check one pack against the resolver's ref.
 
     ``pack`` is whatever ``scan_pack`` takes: a directory for ``check``, a
     ``ZipSource`` for ``crawl``.
     """
-    scan = scan_pack(pack, name)
+    scan = scan_pack(pack, name, roots=roots)
     out = {
         "pack": scan.name,
         "path": scan.path,
         "python_files": scan.python_files,
         "references": len(scan.references),
+        "references_by_root": count_by_root(scan.references),
+        "local_modules": list(scan.local_modules),
         "vendored_comfy": scan.vendored_comfy,
         "unparseable": [{"file": f, "error": e} for f, e in scan.unparseable],
         "breaking": [],
         "soft": [],
         "unresolvable": [],
         "signature_drift": [],
+        "warnings": [],
         "verdict": SAFE,
         "note": "",
     }
     if scan.vendored_comfy:
+        vendored = "/, ".join(scan.vendored_roots) if scan.vendored_roots else "comfy"
         out["verdict"] = SKIPPED
-        out["note"] = "vendors its own comfy/ package; resolved pack-locally, not checked"
+        out["note"] = "vendors its own %s/ package; resolved pack-locally, not checked" % vendored
         return out
     if scan.python_files == 0:
         out["verdict"] = SAFE
         out["note"] = "no Python files"
         return out
 
+    seen_latest = set()
     for ref in scan.references:
+        if not _is_test_file(ref.file) and _is_latest_api_import(ref):
+            latest_key = (ref.file, ref.lineno)
+            if latest_key not in seen_latest:
+                seen_latest.add(latest_key)
+                out["warnings"].append({
+                    "module": ref.module,
+                    "symbol": ref.symbol,
+                    "dotted": ref.dotted,
+                    "root": ref.root,
+                    "file": ref.file,
+                    "line": ref.lineno,
+                    "kind": ref.kind,
+                    "status": V3_LATEST_API,
+                    "soft": ref.soft,
+                    "detail": _V3_LATEST_DETAIL,
+                })
         res = resolver.resolve(ref)
         row = {
             "module": res.module,
             "symbol": res.symbol,
             "dotted": "%s.%s" % (res.module, res.symbol) if res.symbol else res.module,
+            "root": ref.root,
             "file": ref.file,
             "line": ref.lineno,
             "kind": ref.kind,
@@ -172,7 +233,8 @@ def check_pack(resolver, name, pack, ledger=None, sig=None, blame_cache=None):
 
     if out["breaking"]:
         out["verdict"] = WILL_BREAK
-    elif out["unresolvable"] or out["soft"] or out["unparseable"] or out["signature_drift"]:
+    elif (out["unresolvable"] or out["soft"] or out["unparseable"]
+          or out["signature_drift"] or out["warnings"]):
         out["verdict"] = WARN
         bits = []
         if out["unresolvable"]:
@@ -185,6 +247,11 @@ def check_pack(resolver, name, pack, ledger=None, sig=None, blame_cache=None):
             bits.append("%d version-shim call(s) that do not bind here" % len(shims))
         if out["signature_drift"]:
             bits.append("%d monkeypatch(es) behind the upstream signature" % len(out["signature_drift"]))
+        if out["warnings"]:
+            bits.append(
+                "%d direct import(s) of comfy_api.latest (receives breaking changes without warning)"
+                % len(out["warnings"])
+            )
         if out["unparseable"]:
             bits.append("%d file(s) this interpreter could not parse" % len(out["unparseable"]))
         out["note"] = "; ".join(bits)
@@ -192,16 +259,17 @@ def check_pack(resolver, name, pack, ledger=None, sig=None, blame_cache=None):
 
 
 def _check_signatures(sig, scan, out, blame_cache):
-    """Bind every comfy.* call site and monkeypatch against the target ref."""
+    """Bind every ComfyUI core call site and monkeypatch against the target ref."""
     parse_failed = set()
 
-    def target_unparsed(lk, file, line):
+    def target_unparsed(lk, file, line, root):
         if lk.module in parse_failed:
             return
         parse_failed.add(lk.module)
         out["unresolvable"].append({
             "module": lk.module, "symbol": lk.qualname,
             "dotted": "%s.%s" % (lk.module, lk.qualname),
+            "root": root,
             "file": file, "line": line, "kind": "call",
             "status": "TARGET_UNPARSED", "detail": lk.detail,
         })
@@ -209,7 +277,7 @@ def _check_signatures(sig, scan, out, blame_cache):
     for chk in check_call_sites(sig, scan.call_sites):
         call, lk = chk.call, chk.lookup
         if lk.status == PARSE_FAILED:
-            target_unparsed(lk, call.file, call.lineno)
+            target_unparsed(lk, call.file, call.lineno, call.root)
             continue
         if chk.binds:
             continue
@@ -217,6 +285,7 @@ def _check_signatures(sig, scan, out, blame_cache):
             "module": lk.module,
             "symbol": lk.qualname,
             "dotted": "%s.%s" % (lk.module, lk.qualname),
+            "root": call.root,
             "file": call.file,
             "line": call.lineno,
             "kind": "call",
@@ -242,7 +311,7 @@ def _check_signatures(sig, scan, out, blame_cache):
     for patch in scan.monkeypatches:
         lk = sig.lookup(patch.dotted)
         if lk.status == PARSE_FAILED:
-            target_unparsed(lk, patch.file, patch.lineno)
+            target_unparsed(lk, patch.file, patch.lineno, patch.root)
             continue
         if lk.status != FOUND:
             continue
@@ -253,6 +322,7 @@ def _check_signatures(sig, scan, out, blame_cache):
             "module": lk.module,
             "symbol": lk.qualname,
             "dotted": "%s.%s" % (lk.module, lk.qualname),
+            "root": patch.root,
             "file": patch.file,
             "line": patch.lineno,
             "kind": "monkeypatch",
