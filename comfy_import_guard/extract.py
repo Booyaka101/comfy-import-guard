@@ -20,7 +20,7 @@ from .scopes import (
     VENDORED_CORE_ROOTS,
     ScopeIndex,
     _is_core_module,
-    attr_parts,
+    resolve_core_chain,
 )
 from .signature import ParamSpec, name_of
 
@@ -119,6 +119,23 @@ class Monkeypatch:
         return self.dotted.split(".", 1)[0]
 
 
+@dataclass(frozen=True)
+class PatchWrite:
+    """Any static write or monkeypatch targeting a ComfyUI core attribute."""
+
+    dotted: str
+    file: str
+    lineno: int
+    kind: str = "assign"    # assign | annassign | augassign | setattr
+    soft: bool = False
+    preserves_original: bool = False
+    has_signature: bool = False
+
+    @property
+    def root(self):
+        return self.dotted.split(".", 1)[0]
+
+
 @dataclass
 class PackScan:
     name: str
@@ -126,6 +143,7 @@ class PackScan:
     references: list = field(default_factory=list)
     call_sites: list = field(default_factory=list)
     monkeypatches: list = field(default_factory=list)
+    writes: list = field(default_factory=list)
     unparseable: list = field(default_factory=list)   # (relpath, message)
     vendored_comfy: bool = False
     vendored_roots: tuple = ()
@@ -339,10 +357,12 @@ def scan_pack(pack, name=None, roots=None):
             scan.unparseable.append((rel, str(exc)))
             continue
         scan.references.extend(extract_references(tree, rel, roots=effective_roots))
-        calls, patches = extract_calls(tree, rel, roots=effective_roots)
+        calls, patches, writes = _extract_calls_and_writes(tree, rel, roots=effective_roots)
         scan.call_sites.extend(calls)
         scan.monkeypatches.extend(patches)
+        scan.writes.extend(writes)
     scan.references = _dedupe(scan.references)
+    scan.writes = _dedupe_writes(scan.writes)
     return scan
 
 
@@ -363,25 +383,57 @@ def extract_calls(tree, filename, roots=CORE_ROOTS):
     shape and a monkeypatch needs the replacement's parameter list, neither of
     which fits the Reference model.
     """
+    calls, patches, _writes = _extract_calls_and_writes(tree, filename, roots=roots)
+    return calls, patches
+
+
+def extract_writes(tree, filename, roots=CORE_ROOTS):
+    """All static writes/monkeypatches targeting ComfyUI core attributes."""
+    _calls, _patches, writes = _extract_calls_and_writes(tree, filename, roots=roots)
+    return _dedupe_writes(writes)
+
+
+def _record_writes(node, scopes, defs, filename, soft, roots, patches, writes):
+    node_soft = _is_soft(node.lineno, soft)
+    saved = scopes.saved_targets(node, roots=roots)
+    for dotted, kind, value_node in scopes.write_targets(node, roots=roots):
+        spec = (
+            _replacement_spec(value_node, defs)
+            if kind in ("assign", "setattr") and value_node is not None
+            else None
+        )
+        if spec is not None:
+            patches.append(Monkeypatch(dotted, filename, node.lineno, spec, node_soft))
+        writes.append(PatchWrite(
+            dotted=dotted,
+            file=filename,
+            lineno=node.lineno,
+            kind=kind,
+            soft=node_soft,
+            preserves_original=dotted in saved,
+            has_signature=spec is not None,
+        ))
+
+
+def _extract_calls_and_writes(tree, filename, roots=CORE_ROOTS):
     soft = _soft_line_ranges(tree, CALL_SOFT_EXCEPTIONS)
     scopes = ScopeIndex(tree, roots=roots)
     calls = []
     patches = []
+    writes = []
     for node in ast.walk(tree):
         if node not in scopes.by_node:
             continue
         aliases, defs = scopes.maps(node)
-        if isinstance(node, ast.Assign):
-            patches.extend(_patches_from_assign(node, aliases, defs, filename, soft, roots=roots))
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            _record_writes(node, scopes, defs, filename, soft, roots, patches, writes)
         elif isinstance(node, ast.Call):
             if _is_getattr(node) and scopes.is_builtin(node, "getattr"):
                 continue
             if _is_setattr(node) and scopes.is_builtin(node, "setattr"):
-                patch = _patch_from_setattr(node, aliases, defs, filename, soft, roots=roots)
-                if patch:
-                    patches.append(patch)
+                _record_writes(node, scopes, defs, filename, soft, roots, patches, writes)
                 continue
-            dotted = _chain(node.func, aliases, roots=roots)
+            dotted = resolve_core_chain(node.func, aliases, roots=roots)
             if not dotted or len(dotted.split(".")) < 2:
                 continue
             calls.append(CallSite(
@@ -392,7 +444,85 @@ def extract_calls(tree, filename, roots=CORE_ROOTS):
                 star_kwargs=any(k.arg is None for k in node.keywords),
                 soft=_is_soft(node.lineno, soft),
             ))
-    return calls, patches
+    return calls, patches, writes
+
+
+def build_collision_graph(pack_writes, roots=None):
+    """Build a cross-pack monkeypatch collision graph over tracked core targets.
+
+    ``pack_writes`` maps ``pack_name -> iterable[PatchWrite]`` (or an iterable
+    of ``PackScan`` objects). Only targets written by two or more distinct packs
+    are reported as collisions.
+    """
+    if isinstance(pack_writes, dict):
+        items = pack_writes.items()
+    else:
+        items = ((scan.name, scan.writes) for scan in pack_writes)
+
+    allowed_roots = None if roots is None else set(roots)
+    by_target = {}
+    for pack_name, writes in items:
+        for w in writes:
+            if allowed_roots is not None and w.root not in allowed_roots:
+                continue
+            by_target.setdefault(w.dotted, []).append((pack_name, w))
+
+    targets = []
+    pair_targets = {}
+    packs_map = {}
+
+    for dotted in sorted(by_target):
+        entries = by_target[dotted]
+        distinct_packs = sorted({pack_name for pack_name, _ in entries})
+        if len(distinct_packs) < 2:
+            continue
+        hard_packs = {pack_name for pack_name, w in entries if not w.soft}
+        sorted_entries = sorted(
+            entries,
+            key=lambda item: (item[0], item[1].file, item[1].lineno, item[1].kind),
+        )
+        targets.append({
+            "dotted": dotted,
+            "root": dotted.split(".", 1)[0],
+            "packs": distinct_packs,
+            "pack_count": len(distinct_packs),
+            "hard": len(hard_packs) >= 2,
+            "writes": [
+                {
+                    "pack": pack_name,
+                    "file": w.file,
+                    "line": w.lineno,
+                    "kind": w.kind,
+                    "soft": w.soft,
+                    "preserves_original": w.preserves_original,
+                    "has_signature": w.has_signature,
+                }
+                for pack_name, w in sorted_entries
+            ],
+        })
+        for pack_name in distinct_packs:
+            packs_map.setdefault(pack_name, []).append(dotted)
+        for i, pack_a in enumerate(distinct_packs):
+            for pack_b in distinct_packs[i + 1:]:
+                pair_targets.setdefault((pack_a, pack_b), []).append(dotted)
+
+    edges = [
+        {
+            "source": pair[0],
+            "target": pair[1],
+            "targets": sorted(shared),
+            "weight": len(shared),
+        }
+        for pair, shared in sorted(pair_targets.items())
+    ]
+    packs_sorted = {pack: sorted(tlist) for pack, tlist in sorted(packs_map.items())}
+    return {
+        "targets": targets,
+        "edges": edges,
+        "packs": packs_sorted,
+        "colliding_targets": len(targets),
+        "colliding_packs": len(packs_sorted),
+    }
 
 
 # ------------------------------------------------------------------ internals
@@ -463,7 +593,7 @@ def _attribute_refs(tree, filename, scopes, soft, roots=CORE_ROOTS):
         aliases, _ = scopes.maps(node)
         if (isinstance(node, ast.Call) and _is_getattr(node) and
                 scopes.is_builtin(node, "getattr") and len(node.args) >= 2):
-            dotted = _chain(node.args[0], aliases, roots=roots)
+            dotted = resolve_core_chain(node.args[0], aliases, roots=roots)
             target = node.args[1]
             if dotted and isinstance(target, ast.Constant) and isinstance(target.value, str):
                 refs.append(
@@ -473,7 +603,7 @@ def _attribute_refs(tree, filename, scopes, soft, roots=CORE_ROOTS):
             continue
         if not isinstance(node, ast.Attribute) or id(node) in inner:
             continue
-        dotted = _chain(node, aliases, roots=roots)
+        dotted = resolve_core_chain(node, aliases, roots=roots)
         if not dotted:
             continue
         parts = dotted.split(".")
@@ -494,38 +624,6 @@ def _is_setattr(call):
     return isinstance(call.func, ast.Name) and call.func.id == "setattr"
 
 
-def _patches_from_assign(node, aliases, defs, filename, soft, roots=CORE_ROOTS):
-    """``<core>.x.y = fn`` where fn's parameter list is knowable in this file."""
-    spec = _replacement_spec(node.value, defs)
-    if spec is None:
-        return
-    for target in node.targets:
-        if not isinstance(target, ast.Attribute):
-            continue
-        dotted = _chain(target, aliases, roots=roots)
-        if dotted and len(dotted.split(".")) >= 2:
-            yield Monkeypatch(dotted, filename, node.lineno, spec,
-                              _is_soft(node.lineno, soft))
-
-
-def _patch_from_setattr(call, aliases, defs, filename, soft, roots=CORE_ROOTS):
-    """``setattr(<core>.x, "y", fn)`` with a literal name."""
-    if len(call.args) != 3:
-        return None
-    base = _chain(call.args[0], aliases, roots=roots) if isinstance(call.args[0], ast.Attribute) else (
-        aliases.get(call.args[0].id) if isinstance(call.args[0], ast.Name) else None)
-    name = call.args[1]
-    if not base or not _is_core_module(base, roots):
-        return None
-    if not (isinstance(name, ast.Constant) and isinstance(name.value, str)):
-        return None
-    spec = _replacement_spec(call.args[2], defs)
-    if spec is None:
-        return None
-    return Monkeypatch("%s.%s" % (base, name.value), filename, call.lineno, spec,
-                       _is_soft(call.lineno, soft))
-
-
 def _replacement_spec(value, defs):
     """Parameter spec of the replacement expression, or None when unknowable.
 
@@ -540,18 +638,6 @@ def _replacement_spec(value, defs):
     return None
 
 
-def _chain(node, aliases, roots=CORE_ROOTS):
-    """Expand an attribute chain to a ComfyUI core dotted path, or None."""
-    parsed = attr_parts(node)
-    if parsed is None:
-        return None
-    root = aliases.get(parsed[0])
-    if root is None:
-        return None
-    dotted = ".".join((root,) + parsed[1])
-    return dotted if _is_core_module(dotted, roots) else None
-
-
 def _dedupe(refs):
     seen = set()
     out = []
@@ -561,4 +647,16 @@ def _dedupe(refs):
             continue
         seen.add(key)
         out.append(r)
+    return out
+
+
+def _dedupe_writes(writes):
+    seen = set()
+    out = []
+    for w in sorted(writes, key=lambda w: (w.file, w.lineno, w.dotted, w.kind)):
+        key = (w.dotted, w.file, w.lineno, w.kind)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(w)
     return out

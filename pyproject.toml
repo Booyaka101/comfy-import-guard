@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "comfy-import-guard"
-version = "1.5.0"
+version = "1.6.0"
 description = "Predict and attribute ComfyUI custom-node breakage: removed ComfyUI core symbols, unbindable calls, V3 latest usage, and signature drift."
 readme = "README.md"
 license = { text = "MIT" }

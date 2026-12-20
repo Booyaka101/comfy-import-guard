@@ -7,7 +7,7 @@ import os
 
 from .blame import blame_signature
 from .errors import BadInputError
-from .extract import FROM, MODULE, STAR, scan_pack
+from .extract import FROM, MODULE, STAR, build_collision_graph, scan_pack
 from .resolve import MODULE_MISSING, Resolver
 from .scopes import CORE_ROOTS
 from .signature import (
@@ -16,6 +16,8 @@ from .signature import (
     SignatureResolver,
     check_call_sites,
     replacement_drops,
+    synthesize_badcall_shim,
+    synthesize_sigdrift_shim,
 )
 
 SAFE = "SAFE"
@@ -123,16 +125,33 @@ def check(repo, comfy_dir, target="origin/master", ledger=None, packs=None, sign
         "target_sha": repo.resolve_ref(target),
         "roots": active_roots,
         "packs": [],
+        "monkeypatch_collisions": {
+            "targets": [],
+            "edges": [],
+            "packs": {},
+            "colliding_targets": 0,
+            "colliding_packs": 0,
+        },
         "filter_misses": filter_misses,
         "totals": {"packs": len(entries), "will_break": 0, "safe": 0,
                    "warn": 0, "skipped": 0, "breaking_symbols": 0,
-                   "signature_drift": 0, "v3_latest_warnings": 0},
+                   "signature_drift": 0, "v3_latest_warnings": 0,
+                   "monkeypatch_collisions": 0},
     }
 
+    pack_writes = {}
     for i, (name, path) in enumerate(entries, 1):
-        done = check_pack(resolver, name, path, ledger, sig, blame_cache, roots=roots)
+        writes = []
+        done = check_pack(
+            resolver, name, path, ledger, sig, blame_cache, roots=roots, writes_out=writes
+        )
+        pack_writes[done["pack"]] = writes
         report["packs"].append(done)
         log("  [%d/%d] %s  %s" % (i, len(entries), name, done["verdict"]))
+
+    collisions = build_collision_graph(pack_writes, roots=roots)
+    report["monkeypatch_collisions"] = collisions
+    _attach_pack_collisions(report["packs"], collisions)
 
     for p in report["packs"]:
         key = {SAFE: "safe", WILL_BREAK: "will_break", WARN: "warn", SKIPPED: "skipped"}[
@@ -142,16 +161,56 @@ def check(repo, comfy_dir, target="origin/master", ledger=None, packs=None, sign
         report["totals"]["breaking_symbols"] += len(p["breaking"])
         report["totals"]["signature_drift"] += len(p["signature_drift"])
         report["totals"]["v3_latest_warnings"] += len(p["warnings"])
+    report["totals"]["monkeypatch_collisions"] = collisions["colliding_targets"]
     return report
 
 
-def check_pack(resolver, name, pack, ledger=None, sig=None, blame_cache=None, roots=None):
+def _attach_pack_collisions(pack_reports, collisions):
+    """Attach per-pack cross-pack monkeypatch collisions and upgrade SAFE -> WARN."""
+    by_pack = {}
+    for target in collisions["targets"]:
+        all_packs = target["packs"]
+        for write in target["writes"]:
+            pack = write["pack"]
+            others = [other for other in all_packs if other != pack]
+            by_pack.setdefault(pack, []).append({
+                "dotted": target["dotted"],
+                "root": target["root"],
+                "others": others,
+                "file": write["file"],
+                "line": write["line"],
+                "kind": write["kind"],
+                "soft": write["soft"],
+                "preserves_original": write["preserves_original"],
+                "hard": target["hard"],
+            })
+
+    for pack_rep in pack_reports:
+        rows = by_pack.get(pack_rep["pack"], [])
+        pack_rep["collisions"] = rows
+        if not rows or pack_rep["verdict"] == SKIPPED:
+            continue
+        distinct_targets = len({r["dotted"] for r in rows})
+        note_bit = "%d cross-pack monkeypatch collision(s)" % distinct_targets
+        if pack_rep["verdict"] == SAFE:
+            pack_rep["verdict"] = WARN
+            pack_rep["note"] = note_bit
+        elif pack_rep["note"]:
+            pack_rep["note"] += "; " + note_bit
+        else:
+            pack_rep["note"] = note_bit
+
+
+def check_pack(resolver, name, pack, ledger=None, sig=None, blame_cache=None, roots=None,
+               writes_out=None):
     """Check one pack against the resolver's ref.
 
     ``pack`` is whatever ``scan_pack`` takes: a directory for ``check``, a
     ``ZipSource`` for ``crawl``.
     """
     scan = scan_pack(pack, name, roots=roots)
+    if writes_out is not None:
+        writes_out.extend(scan.writes)
     out = {
         "pack": scan.name,
         "path": scan.path,
@@ -166,6 +225,7 @@ def check_pack(resolver, name, pack, ledger=None, sig=None, blame_cache=None, ro
         "unresolvable": [],
         "signature_drift": [],
         "warnings": [],
+        "collisions": [],
         "verdict": SAFE,
         "note": "",
     }
@@ -306,6 +366,17 @@ def _check_signatures(sig, scan, out, blame_cache):
         att = _signature_attribution(sig, lk, chk.first_param, blame_cache)
         if att:
             row["attribution"] = att
+        shim = synthesize_badcall_shim(
+            row["dotted"],
+            lk.spec,
+            call,
+            chk.problems,
+            module=lk.module,
+            attribution=att,
+            roots=scan.roots,
+        )
+        if shim is not None and shim.verified:
+            row["shim"] = shim.to_dict()
         out["breaking"].append(row)
 
     for patch in scan.monkeypatches:
@@ -336,6 +407,17 @@ def _check_signatures(sig, scan, out, blame_cache):
         att = _signature_attribution(sig, lk, dropped[0], blame_cache)
         if att:
             row["attribution"] = att
+        shim = synthesize_sigdrift_shim(
+            row["dotted"],
+            lk.spec,
+            patch.replacement,
+            dropped,
+            module=lk.module,
+            attribution=att,
+            roots=scan.roots,
+        )
+        if shim is not None and shim.verified:
+            row["shim"] = shim.to_dict()
         out["signature_drift"].append(row)
 
 
