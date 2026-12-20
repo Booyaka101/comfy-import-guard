@@ -22,6 +22,7 @@ class _Scope:
         self.bindings = {}
         self.external = {}
         self.wildcard = False
+        self.saved_exprs = []
 
     def bind(self, name, value=None):
         if name in self.bindings and self.bindings[name] != value:
@@ -122,6 +123,64 @@ class ScopeIndex(ast.NodeVisitor):
         owner, _ = self._lookup(self.by_node[node], name)
         return owner is None
 
+    def saved_targets(self, node, roots=None):
+        """Core dotted paths saved to variables in scopes visible to ``node``."""
+        active_roots = self.roots if roots is None else tuple(roots)
+        saved = set()
+        scope = self.by_node[node]
+        while scope is not None:
+            for expr in scope.saved_exprs:
+                if expr not in self.by_node:
+                    continue
+                aliases, _ = self.maps(expr)
+                if isinstance(expr, ast.Attribute):
+                    dotted = resolve_core_chain(expr, aliases, roots=active_roots)
+                elif (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name)
+                      and expr.func.id == "getattr" and self.is_builtin(expr, "getattr")
+                      and len(expr.args) >= 2):
+                    dotted = resolve_attr_call_target(expr, aliases, roots=active_roots)
+                else:
+                    dotted = None
+                if dotted and "." in dotted:
+                    saved.add(dotted)
+            scope = scope.parent
+        return frozenset(saved)
+
+    def write_targets(self, node, roots=None):
+        """Core attribute write targets for Assign, AnnAssign, AugAssign or setattr.
+
+        Returns ``[(dotted, kind, value_node_or_none), ...]`` for every statically
+        resolved core attribute write in ``node``.
+        """
+        if node not in self.by_node:
+            return []
+        active_roots = self.roots if roots is None else tuple(roots)
+        aliases, _ = self.maps(node)
+        out = []
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                for attr, val in _iter_assign_attr_targets(target, node.value):
+                    dotted = resolve_core_chain(attr, aliases, roots=active_roots)
+                    if dotted and "." in dotted:
+                        out.append((dotted, "assign", val))
+        elif isinstance(node, ast.AnnAssign):
+            if node.value is not None and isinstance(node.target, ast.Attribute):
+                dotted = resolve_core_chain(node.target, aliases, roots=active_roots)
+                if dotted and "." in dotted:
+                    out.append((dotted, "annassign", node.value))
+        elif isinstance(node, ast.AugAssign):
+            if isinstance(node.target, ast.Attribute):
+                dotted = resolve_core_chain(node.target, aliases, roots=active_roots)
+                if dotted and "." in dotted:
+                    out.append((dotted, "augassign", node.value))
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+              and node.func.id == "setattr" and self.is_builtin(node, "setattr")
+              and len(node.args) == 3):
+            dotted = resolve_attr_call_target(node, aliases, roots=active_roots)
+            if dotted and "." in dotted:
+                out.append((dotted, "setattr", node.args[2]))
+        return out
+
     def _target(self, node, binding=None):
         if isinstance(node, ast.Name):
             self.by_node[node] = self.scope
@@ -159,6 +218,8 @@ class ScopeIndex(ast.NodeVisitor):
 
     def visit_Assign(self, node):
         self.visit(node.value)
+        if isinstance(node.value, (ast.Attribute, ast.Call)):
+            self.scope.saved_exprs.append(node.value)
         binding = ("alias", node.value) if isinstance(node.value, (ast.Name, ast.Attribute)) else None
         for target in node.targets:
             self._target(target, binding)
@@ -166,6 +227,8 @@ class ScopeIndex(ast.NodeVisitor):
     def visit_AnnAssign(self, node):
         if node.value is not None:
             self.visit(node.value)
+            if isinstance(node.value, (ast.Attribute, ast.Call)):
+                self.scope.saved_exprs.append(node.value)
             binding = ("alias", node.value) if isinstance(node.value, (ast.Name, ast.Attribute)) else None
             self._target(node.target, binding)
         elif isinstance(node.target, ast.Name) and self.scope.kind != "function":
@@ -336,3 +399,43 @@ def attr_parts(node):
         return None
     parts.reverse()
     return cur.id, tuple(parts)
+
+
+def resolve_core_chain(node, aliases, roots=CORE_ROOTS):
+    """Expand an attribute chain to a ComfyUI core dotted path, or None."""
+    parsed = attr_parts(node)
+    if parsed is None:
+        return None
+    root = aliases.get(parsed[0])
+    if root is None:
+        return None
+    dotted = ".".join((root,) + parsed[1])
+    return dotted if _is_core_module(dotted, roots) else None
+
+
+def resolve_attr_call_target(call, aliases, roots=CORE_ROOTS):
+    """Resolve ``getattr(core_obj, 'attr', ...)`` / ``setattr(core_obj, 'attr', v)``."""
+    if len(call.args) < 2:
+        return None
+    base = resolve_core_chain(call.args[0], aliases, roots=roots)
+    name = call.args[1]
+    if not base:
+        return None
+    if not (isinstance(name, ast.Constant) and isinstance(name.value, str) and name.value):
+        return None
+    return "%s.%s" % (base, name.value)
+
+
+def _iter_assign_attr_targets(target, value):
+    """Yield ``(ast.Attribute, paired_value_or_none)`` from an assignment target."""
+    if isinstance(target, ast.Attribute):
+        yield target, value
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        paired = (
+            value.elts
+            if isinstance(value, (ast.Tuple, ast.List)) and len(value.elts) == len(target.elts)
+            else None
+        )
+        for idx, item in enumerate(target.elts):
+            item_val = paired[idx] if paired is not None else None
+            yield from _iter_assign_attr_targets(item, item_val)

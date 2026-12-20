@@ -71,12 +71,16 @@ def build_parser():
     c.add_argument("--no-update", action="store_true", help="skip git fetch")
     c.add_argument("--no-signatures", action="store_true",
                    help="skip call-site and monkeypatch signature checks")
+    c.add_argument("--shims", action="store_true",
+                   help="print verified compatibility shims for BADCALL and SIGDRIFT findings")
     c.add_argument("--strict", action="store_true",
                    help="exit 1 when any pack warns as well, not only when one will break")
 
     b = sub.add_parser("blame", help="name the commit and PR that removed a symbol")
     b.add_argument("symbol", help="e.g. comfy.ldm.minimax.model.time_shift_slope or server.PromptServer")
     b.add_argument("--param", help="blame a parameter of that symbol instead of the symbol itself")
+    b.add_argument("--shim", action="store_true",
+                   help="print a verified compatibility shim for --param signature diffs")
     b.add_argument("--no-ledger", action="store_true", help="ignore the ledger, always use git")
     b.add_argument("--record", action="store_true", help="write the result back to the ledger")
     b.add_argument("--head", default=DEFAULT_TARGET, help="ref treated as current")
@@ -182,7 +186,7 @@ def _dispatch(args):
         if args.json:
             print(json.dumps(rep, indent=2))
         else:
-            _print_check(rep)
+            _print_check(rep, show_shims=args.shims)
         failing = rep["totals"]["will_break"] or (
             args.strict and rep["totals"]["warn"])
         return 1 if failing else 0
@@ -195,7 +199,7 @@ def _dispatch(args):
             if args.json:
                 print(json.dumps(rep, indent=2))
             else:
-                _print_param_blame(rep)
+                _print_param_blame(rep, show_shim=args.shim)
             return 0 if rep.get("changed_in_commit") else 1
 
         use_ledger = not args.no_ledger
@@ -266,7 +270,7 @@ def _format_ref_counts(by_root):
     return " (%s)" % ", ".join("%s: %d" % item for item in by_root.items())
 
 
-def _print_check(rep):
+def _print_check(rep, show_shims=False):
     print("comfy-import-guard check")
     print("  install : %s" % rep["custom_nodes"])
     print("  target  : %s (%s)" % (rep["target"], rep["target_sha"][:9]))
@@ -286,6 +290,7 @@ def _print_check(rep):
                 print("                %s" % row["detail"])
                 print("                upstream accepts %s" % row["upstream_params"])
                 _print_signature_attribution(row.get("attribution"))
+                _print_shim(row.get("shim"), show_code=show_shims)
                 continue
             print("       MISSING  %s" % row["dotted"])
             print("                %s:%s  (%s)" % (row["file"], row["line"], row["kind"]))
@@ -305,6 +310,11 @@ def _print_check(rep):
             print("       SIGDRIFT %s  %s:%s" % (row["dotted"], row["file"], row["line"]))
             print("                %s" % row["detail"])
             _print_signature_attribution(row.get("attribution"))
+            _print_shim(row.get("shim"), show_code=show_shims)
+        for row in p.get("collisions") or []:
+            print("       COLLIDE  %s  %s:%s (%s)" % (
+                row["dotted"], row["file"], row["line"], row["kind"]))
+            print("                also patched by %s" % ", ".join(row["others"]))
         for row in p.get("warnings") or []:
             label = "LATEST" if row.get("status") == V3_LATEST_API else row.get("status", "WARN")
             print("       %-8s %s  %s:%s" % (label, row["dotted"], row["file"], row["line"]))
@@ -326,16 +336,42 @@ def _print_check(rep):
             print("     note: %s" % p["note"])
         print()
 
+    collisions = rep.get("monkeypatch_collisions") or {}
+    if collisions.get("colliding_targets"):
+        print("Monkeypatch collision graph (%d target(s), %d pack(s)):" % (
+            collisions["colliding_targets"], collisions["colliding_packs"]))
+        for target in collisions.get("targets") or []:
+            print("  %s -> %s" % (target["dotted"], ", ".join(target["packs"])))
+        for edge in collisions.get("edges") or []:
+            print("  edge %s <-> %s (%d shared): %s" % (
+                edge["source"], edge["target"], edge["weight"], ", ".join(edge["targets"])))
+        print()
+
     t = rep["totals"]
     line = "%d pack(s): %d will break, %d safe, %d warn, %d skipped; %d breaking reference(s)" % (
         t["packs"], t["will_break"], t["safe"], t["warn"], t["skipped"], t["breaking_symbols"])
     if t.get("signature_drift"):
         line += ", %d signature drift(s)" % t["signature_drift"]
+    if t.get("monkeypatch_collisions"):
+        line += ", %d monkeypatch collision(s)" % t["monkeypatch_collisions"]
     if t.get("v3_latest_warnings"):
         line += ", %d comfy_api.latest warning(s)" % t["v3_latest_warnings"]
     print(line)
     if t["will_break"]:
         print("Run `comfy-import-guard blame <module.Symbol>` for the commit that removed it.")
+
+
+def _print_shim(shim, show_code=False, indent="                "):
+    if not shim or not shim.get("verified"):
+        return
+    if not show_code:
+        print("%sverified %s compatibility shim available (--shims or --json)" % (
+            indent, shim.get("kind", "")))
+        return
+    print("%sverified %s shim (%s):" % (
+        indent, shim.get("kind", ""), ", ".join(shim.get("guards") or ())))
+    for code_line in (shim.get("code") or "").splitlines():
+        print("%s  %s" % (indent, code_line))
 
 
 def _print_signature_attribution(att):
@@ -385,7 +421,7 @@ def _print_blame(rep):
         print("  note          : %s" % rep["note"])
 
 
-def _print_param_blame(rep):
+def _print_param_blame(rep, show_shim=False):
     print("%s.%s  parameter '%s'" % (rep["module"], rep["qualname"], rep["param"]))
     if not rep.get("changed_in_commit"):
         print("  status        : no change found in %s" % rep["module_path"])
@@ -400,8 +436,12 @@ def _print_param_blame(rep):
         print("                  https://github.com/comfyanonymous/ComfyUI/pull/%s" % rep["pr"])
     if rep.get("changed_on"):
         print("  changed on    : %s" % rep["changed_on"])
+    if rep.get("before_params") or rep.get("after_params"):
+        print("  before        : %s" % (rep.get("before_params") or "?"))
+        print("  after         : %s" % (rep.get("after_params") or "?"))
     print("  last good tag : %s" % (rep.get("last_good_tag") or "none"))
     print("  first bad tag : %s" % (rep.get("first_bad_tag") or "not released yet"))
+    _print_shim(rep.get("shim"), show_code=show_shim, indent="  ")
 
 
 def _print_derive(rep):

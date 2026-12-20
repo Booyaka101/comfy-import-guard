@@ -3,10 +3,18 @@
 import re
 
 from .errors import BadInputError
-from .extract import ATTR, Reference
+from .extract import ATTR, CallSite, Reference
 from .resolve import Resolver, exported_names
 from .scopes import CORE_ROOTS, _is_core_module
-from .signature import FOUND, SignatureResolver, spec_from_source
+from .signature import (
+    FOUND,
+    SignatureResolver,
+    bind_call,
+    replacement_drops,
+    spec_from_source,
+    synthesize_badcall_shim,
+    synthesize_sigdrift_shim,
+)
 from .version import sort_tags
 
 PR_RE = re.compile(r"\(#(\d+)\)\s*$")
@@ -249,6 +257,9 @@ def blame_signature(repo, module, qualname, param, head="origin/master"):
         "changed_on": None,
         "last_good_tag": None,
         "first_bad_tag": None,
+        "before_params": None,
+        "after_params": None,
+        "shim": None,
     }
     if event is None:
         return report
@@ -266,15 +277,117 @@ def blame_signature(repo, module, qualname, param, head="origin/master"):
         lambda t: _param_at(repo, t, path, qualname, param) != (direction == "added"))
     report["last_good_tag"] = last_good
     report["first_bad_tag"] = first_bad
+
+    before_spec = _spec_at(repo, event["sha"] + "^", path, qualname)
+    after_spec = _spec_at(repo, event["sha"], path, qualname)
+    head_spec = _spec_at(repo, head, path, qualname)
+    report["before_params"] = before_spec.render() if before_spec else None
+    report["after_params"] = after_spec.render() if after_spec else None
+    shim = _shim_from_blame_specs(
+        module, qualname, param, direction, before_spec, head_spec or after_spec, report
+    )
+    if shim is not None and shim.verified:
+        report["shim"] = shim.to_dict()
     return report
 
 
-def _param_at(repo, ref, path, qualname, param):
+def _spec_at(repo, ref, path, qualname):
     src = repo.read_file(ref, path)
     if src is None:
-        return False
-    spec = spec_from_source(src, qualname)
+        return None
+    return spec_from_source(src, qualname)
+
+
+def _param_at(repo, ref, path, qualname, param):
+    spec = _spec_at(repo, ref, path, qualname)
     return spec is not None and param in spec.names
+
+
+def _blame_attribution(report):
+    return {
+        "param": report.get("param"),
+        "direction": report.get("direction"),
+        "changed_in_commit": report.get("changed_in_commit"),
+        "pr": report.get("pr"),
+        "changed_on": report.get("changed_on"),
+        "last_good_tag": report.get("last_good_tag"),
+        "first_bad_tag": report.get("first_bad_tag"),
+        "source": "git",
+    }
+
+
+def _shim_from_blame_specs(module, qualname, param, direction, before_spec, target_spec, report,
+                           kind="auto"):
+    """Synthesize and verify a minimal compatibility shim from a proven git signature diff."""
+    if before_spec is None or target_spec is None:
+        return None
+    dotted = "%s.%s" % (module, qualname)
+    att = _blame_attribution(report)
+
+    if direction == "added":
+        if kind in ("auto", "SIGDRIFT"):
+            dropped = replacement_drops(target_spec, before_spec)
+            if dropped:
+                return synthesize_sigdrift_shim(
+                    dotted, target_spec, before_spec, dropped, module=module, attribution=att
+                )
+        if kind in ("auto", "BADCALL"):
+            req_pos = len(before_spec.positional) - before_spec.defaults
+            call = CallSite(
+                dotted=dotted,
+                file="<blame>",
+                lineno=1,
+                nargs=req_pos,
+                keywords=tuple(before_spec.kwonly_required),
+                star_args=False,
+                star_kwargs=False,
+            )
+            problems = bind_call(target_spec, call.nargs, call.keywords)
+            if problems:
+                return synthesize_badcall_shim(
+                    dotted, target_spec, call, problems, module=module, attribution=att
+                )
+        return None
+
+    if direction == "removed" and kind in ("auto", "BADCALL"):
+        req_pos = len(target_spec.positional) - target_spec.defaults
+        keywords = list(target_spec.kwonly_required)
+        if param in before_spec.posonly:
+            nargs = max(req_pos, len(target_spec.positional) + 1)
+        else:
+            nargs = req_pos
+            if param not in keywords:
+                keywords.append(param)
+        call = CallSite(
+            dotted=dotted,
+            file="<blame>",
+            lineno=1,
+            nargs=nargs,
+            keywords=tuple(keywords),
+            star_args=False,
+            star_kwargs=False,
+        )
+        problems = bind_call(target_spec, call.nargs, call.keywords)
+        if problems:
+            return synthesize_badcall_shim(
+                dotted, target_spec, call, problems, module=module, attribution=att
+            )
+    return None
+
+
+def synthesize_blame_shim(repo, module, qualname, param, head="origin/master", kind="auto"):
+    """Blame a parameter diff and return a verified CompatibilityShim, or None."""
+    rep = blame_signature(repo, module, qualname, param, head=head)
+    if not rep.get("changed_in_commit"):
+        return None
+    path = rep["module_path"]
+    before_spec = _spec_at(repo, rep["changed_in_commit"] + "^", path, qualname)
+    after_spec = _spec_at(repo, rep["changed_in_commit"], path, qualname)
+    head_spec = _spec_at(repo, head, path, qualname)
+    return _shim_from_blame_specs(
+        module, qualname, param, rep["direction"], before_spec, head_spec or after_spec, rep,
+        kind=kind,
+    )
 
 
 def record(ledger, report, packs=()):
