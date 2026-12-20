@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.6.0 - 2026-12-20
+
+- Add cross-pack monkeypatch collision graph over tracked ComfyUI core targets
+  (`comfy.*` and active core roots) in `scopes.py`, `extract.py`, `report.py`,
+  and `cli.py`, capturing `Assign`, `AnnAssign`, `AugAssign`, and literal
+  builtin `setattr` writes (including decorated functions, `functools.partial`,
+  and imported callables) while respecting lexical shadowing, wildcards, and
+  shadowed builtins. Surface multi-pack collisions in `check` JSON output
+  (`monkeypatch_collisions`, per-pack `collisions`, `totals.monkeypatch_collisions`),
+  promote colliding `SAFE` packs to `WARN`, and print `COLLIDE` entries plus the
+  collision graph summary in CLI output.
+- Add minimal `inspect.signature` and `hasattr` AST compatibility shim synthesis
+  for proven `BADCALL` and `SIGDRIFT` findings in `signature.py` and `blame.py`
+  (`CompatibilityShim`, `synthesize_badcall_shim()`, `synthesize_sigdrift_shim()`,
+  `synthesize_blame_shim()`), verified via closed-loop `verify_shim()` re-check
+  (parsing and re-analyzing the generated shim to confirm zero syntax errors and
+  zero remaining hard `BADCALL`/`SIGDRIFT` findings). Expose verified shims in
+  `check` and `blame --param` JSON output and via `--shims` / `--shim` CLI flags.
+
 ## 1.5.0 - 2026-12-07
 
 - Expand AST extraction, symbol resolution, signature checks, `blame`,
