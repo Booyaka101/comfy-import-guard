@@ -1,12 +1,19 @@
 """Cross-pack monkeypatch collision graph and verified compatibility shim synthesis."""
 
 import ast
+import importlib.util
 import json
+import sys
 import types
 
 from comfy_import_guard.blame import blame_signature, synthesize_blame_shim
 from comfy_import_guard.cli import main
-from comfy_import_guard.extract import CallSite, build_collision_graph, extract_writes, scan_pack
+from comfy_import_guard.extract import (
+    CallSite,
+    build_collision_graph,
+    extract_writes,
+    scan_pack,
+)
 from comfy_import_guard.ledger import Ledger
 from comfy_import_guard.report import WARN, WILL_BREAK, check
 from comfy_import_guard.signature import (
@@ -54,24 +61,27 @@ def _make_pack(root, name, files):
     return pack_dir
 
 
-def _exec_shim(code, root_name, module_tree):
-    """Execute a verified shim against an in-memory stub module tree."""
-    import sys
+def _load_shim(tmp_path, code, module_tree, name="synthesized_shim"):
+    """Load a verified shim module against an in-memory stub module tree."""
+    shim_path = tmp_path / f"{name}.py"
+    shim_path.write_text(code, encoding="utf-8")
 
     saved = {}
     for mod_name, mod_obj in module_tree.items():
         saved[mod_name] = sys.modules.get(mod_name)
         sys.modules[mod_name] = mod_obj
-    ns = {}
     try:
-        exec(compile(code, "<shim>", "exec"), ns)
+        spec = importlib.util.spec_from_file_location(name, shim_path)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return vars(module)
     finally:
         for mod_name, prev in saved.items():
             if prev is None:
                 sys.modules.pop(mod_name, None)
             else:
                 sys.modules[mod_name] = prev
-    return ns
 
 
 # ------------------------------------------------ cross-pack collision graph
@@ -171,10 +181,10 @@ def test_collision_graph_reports_multi_pack_writes_edges_and_roots(tmp_path):
         "pack_alpha", "pack_beta", "pack_gamma"
     ]
     assert target_map["comfy.lora.calculate_weight"]["hard"] is True
-    alpha_write = [
+    alpha_write = next(
         w for w in target_map["comfy.lora.calculate_weight"]["writes"]
         if w["pack"] == "pack_alpha"
-    ][0]
+    )
     assert alpha_write["preserves_original"] is True
 
     edge_map = {(e["source"], e["target"]): e["targets"] for e in full_graph["edges"]}
@@ -232,7 +242,7 @@ def test_check_and_cli_surface_monkeypatch_collisions(tmp_path, capsys):
 # -------------------------------------------- verified compatibility shims
 
 
-def test_synthesize_badcall_unexpected_kw_verified_and_executable():
+def test_synthesize_badcall_unexpected_kw_verified_and_executable(tmp_path):
     upstream = spec_from_source(
         "def calculate_weight(patches, weight, key, intermediate_dtype=None): pass",
         "calculate_weight",
@@ -256,7 +266,7 @@ def test_synthesize_badcall_unexpected_kw_verified_and_executable():
 
     # New upstream (no old_kw)
     lora_mod.calculate_weight = lambda p, w, k, intermediate_dtype=None: ("new", p, w, k)
-    ns = _exec_shim(shim.code, "comfy", {"comfy": comfy_mod, "comfy.lora": lora_mod})
+    ns = _load_shim(tmp_path, shim.code, {"comfy": comfy_mod, "comfy.lora": lora_mod}, name="badcall_shim")
     assert ns["_compat_calculate_weight"](1, 2, 3, old_kw=99) == ("new", 1, 2, 3)
 
     # Old upstream (accepts old_kw)
@@ -303,7 +313,7 @@ def test_synthesize_badcall_missing_required_and_too_many_pos_and_posonly():
     assert "POSITIONAL_ONLY" in shim_po.code
 
 
-def test_synthesize_sigdrift_shim_verified_and_executable():
+def test_synthesize_sigdrift_shim_verified_and_executable(tmp_path):
     upstream = spec_from_source(
         "def calculate_weight(patches, weight, key, intermediate_dtype=None, *, original_weights=None): pass",
         "calculate_weight",
@@ -331,7 +341,7 @@ def test_synthesize_sigdrift_shim_verified_and_executable():
             patches, weight, key, intermediate_dtype, original_weights
         )
     )
-    _exec_shim(shim.code, "comfy", {"comfy": comfy_mod, "comfy.lora": lora_mod})
+    _load_shim(tmp_path, shim.code, {"comfy": comfy_mod, "comfy.lora": lora_mod}, name="sigdrift_new")
     assert lora_mod.calculate_weight(1, 2, 3, "fp16", original_weights="orig") == (
         1, 2, 3, "fp16", "orig"
     )
@@ -340,7 +350,7 @@ def test_synthesize_sigdrift_shim_verified_and_executable():
     lora_old = types.ModuleType("comfy.lora")
     comfy_mod.lora = lora_old
     lora_old.calculate_weight = lambda patches, weight, key: (patches, weight, key)
-    _exec_shim(shim.code, "comfy", {"comfy": comfy_mod, "comfy.lora": lora_old})
+    _load_shim(tmp_path, shim.code, {"comfy": comfy_mod, "comfy.lora": lora_old}, name="sigdrift_old")
     assert lora_old.calculate_weight(1, 2, 3, "fp16", original_weights="orig") == (1, 2, 3)
 
 
