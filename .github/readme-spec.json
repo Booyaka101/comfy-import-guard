@@ -1,0 +1,68 @@
+{
+  "title": "comfy-import-guard",
+  "repo_slug": "comfy-import-guard",
+  "category": "COMFYUI / STATIC GUARD",
+  "meta_right": "v1.6.0 · PYTHON 3.10+ · MIT",
+  "tagline": "Predicts and attributes ComfyUI custom-node import breakage, signature drift, and V3 latest usage.",
+  "schematic": "lint",
+  "status": "ok",
+  "metrics": [
+    ["VERSION", "v1.6.0"],
+    ["DEPENDENCIES", "0 third-party"],
+    ["CORE ROOTS", "8 tracked modules"],
+    ["TEST SUITE", "308 live tests"]
+  ],
+  "buttons": [
+    {"label": "INSTALL / PYPI", "primary": true},
+    {"label": "QUICK START", "primary": false},
+    {"label": "RELEASE v1.6.0", "primary": false}
+  ],
+  "pipeline": [
+    {
+      "title": "Scan Packs",
+      "lines": ["Skip vendored comfy/", "Shadowed local names"]
+    },
+    {
+      "title": "AST Extract",
+      "lines": ["Imports & alias chains", "Scope-aware bindings"]
+    },
+    {
+      "title": "Resolve Ref",
+      "lines": ["git show <ref>:<mod>", "Static re-export map"],
+      "accent": true
+    },
+    {
+      "title": "Bind Check",
+      "lines": ["Missing symbol check", "Call & patch arity"]
+    },
+    {
+      "title": "Attribute",
+      "lines": ["git pickaxe blame", "Release tag boundaries"]
+    }
+  ],
+  "telemetry_chart": {
+    "subtitle": "20-PACK CORPUS / VERIFIED",
+    "rows": [
+      {"label": "Silent packs (20-pack)", "pct": 0.9, "value": "18 / 20 packs", "tone": "forest"},
+      {"label": "True findings verified", "pct": 1.0, "value": "2 / 2 real bugs", "tone": "accent"},
+      {"label": "Py 3.11 pytest suite", "pct": 0.987, "value": "304 / 308 (4 skipped)", "tone": "forest"},
+      {"label": "Runtime dependencies", "pct": 0.05, "value": "0 third-party", "tone": "neutral"}
+    ]
+  },
+  "demo": {
+    "title": "comfy-import-guard · bash",
+    "lines": [
+      {"kind": "cmd", "text": "comfy-import-guard check --comfy-dir /scratch/comfy"},
+      {"kind": "accent", "text": "[!!] ComfyUI-TeaCache  WILL BREAK"},
+      {"kind": "out", "text": "       MISSING  comfy.ldm.lightricks.model.precompute_freqs_cis  nodes.py:12 (from)"},
+      {"kind": "dim", "text": "                removed by f2b002372 in PR #11632 on 2026-01-05 (v0.7.0 -> v0.8.0)"},
+      {"kind": "ok", "text": "[ok] comfyui_controlnet_aux  SAFE  (667 python file(s), 86 core reference(s))"},
+      {"kind": "cmd", "text": "comfy-import-guard blame comfy.lora.calculate_weight --param intermediate_dtype"},
+      {"kind": "out", "text": "  added: c26ca2720  last good tag: v0.1.0  first bad tag: v0.1.1"}
+    ]
+  },
+  "telemetry": {
+    "github_release": true,
+    "pypi": "comfy-import-guard"
+  }
+}
