@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.6.2 - 2026-12-26
+
+- Normalize author and copyright metadata to `Christo Bosch <cbosch101@gmail.com>` in
+  `pyproject.toml` and `LICENSE` (#14).
+- Update `.github/workflows/publish-registry.yml` to skip duplicate Comfy Registry uploads
+  when the exact `project.version` already exists unless `force` is passed via
+  `workflow_dispatch` (#15).
+
 ## 1.6.1 - 2026-12-26
 
 - Exclude `tests/` from the PyPI sdist (`pyproject.toml` `[tool.hatch.build.targets.sdist]`)
