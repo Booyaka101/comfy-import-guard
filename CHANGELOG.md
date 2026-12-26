@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.6.1 - 2026-12-26
+
+- Exclude `tests/` from the PyPI sdist (`pyproject.toml` `[tool.hatch.build.targets.sdist]`)
+  so test-only fixtures and helpers no longer ship inside source distributions.
+- Add `.comfyignore` to exclude `tests/`, `.github/`, `.gitattributes`, and
+  `.gitignore` from Comfy Registry `node.zip` archives packaged by `comfy-cli` /
+  `publish-node-action`.
+- Ship the test-suite cleanup from #12 (replace `exec(compile(...))` with
+  `importlib.util.spec_from_file_location` in `tests/test_collisions_and_shims.py`).
+
 ## 1.6.0 - 2026-12-20
 
 - Add cross-pack monkeypatch collision graph over tracked ComfyUI core targets
