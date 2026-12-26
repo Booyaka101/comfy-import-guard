@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://pypi.org/project/comfy-import-guard/"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-1-light.svg"><img alt="Install from PyPI" src=".github/assets/btn-1-dark.svg" height="34"></picture></a>&nbsp;&nbsp;
   <a href="#quick-start"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg"><img alt="Quick Start" src=".github/assets/btn-2-dark.svg" height="34"></picture></a>&nbsp;&nbsp;
-  <a href="https://github.com/Booyaka101/comfy-import-guard/releases/tag/v1.6.0"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg"><img alt="Release v1.6.0" src=".github/assets/btn-3-dark.svg" height="34"></picture></a>
+  <a href="https://github.com/Booyaka101/comfy-import-guard/releases/tag/v1.6.1"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg"><img alt="Release v1.6.1" src=".github/assets/btn-3-dark.svg" height="34"></picture></a>
 </p>
 
 <p align="center">

@@ -2,12 +2,12 @@
   "title": "comfy-import-guard",
   "repo_slug": "comfy-import-guard",
   "category": "COMFYUI / STATIC GUARD",
-  "meta_right": "v1.6.0 · PYTHON 3.10+ · MIT",
+  "meta_right": "v1.6.1 · PYTHON 3.10+ · MIT",
   "tagline": "Predicts and attributes ComfyUI custom-node import breakage, signature drift, and V3 latest usage.",
   "schematic": "lint",
   "status": "ok",
   "metrics": [
-    ["VERSION", "v1.6.0"],
+    ["VERSION", "v1.6.1"],
     ["DEPENDENCIES", "0 third-party"],
     ["CORE ROOTS", "8 tracked modules"],
     ["TEST SUITE", "308 live tests"]
@@ -15,7 +15,7 @@
   "buttons": [
     {"label": "INSTALL / PYPI", "primary": true},
     {"label": "QUICK START", "primary": false},
-    {"label": "RELEASE v1.6.0", "primary": false}
+    {"label": "RELEASE v1.6.1", "primary": false}
   ],
   "pipeline": [
     {
