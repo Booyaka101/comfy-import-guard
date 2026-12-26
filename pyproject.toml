@@ -59,7 +59,6 @@ packages = ["comfy_import_guard"]
 [tool.hatch.build.targets.sdist]
 include = [
   "comfy_import_guard",
-  "tests",
   "ledger.json",
   "icon.svg",
   "README.md",

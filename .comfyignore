@@ -1,0 +1,5 @@
+# Exclude test suite and repository metadata from Comfy Registry archives.
+tests/
+.github/
+.gitattributes
+.gitignore
