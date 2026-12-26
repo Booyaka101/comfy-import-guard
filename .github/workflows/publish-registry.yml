@@ -1,14 +1,20 @@
 name: publish to comfy registry
 
-# Runs when pyproject.toml's version changes on main, which is how the Comfy
-# Registry docs recommend triggering a publish. It skips instead of failing
-# until REGISTRY_ACCESS_TOKEN is set, so an unconfigured registry does not mean
-# permanently red CI.
+# Runs when pyproject.toml changes on main, which is how the Comfy Registry
+# docs recommend triggering a publish. Skips instead of failing when
+# REGISTRY_ACCESS_TOKEN is unset or when the exact project.version already
+# exists on the Comfy Registry (metadata-only pyproject.toml edits), unless
+# forced via workflow_dispatch.
 on:
   push:
     branches: [main]
     paths: ["pyproject.toml"]
   workflow_dispatch:
+    inputs:
+      force:
+        description: Publish even if this version already exists on Comfy Registry
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -32,7 +38,53 @@ jobs:
       - uses: actions/checkout@v7
         if: steps.guard.outputs.ready == 'true'
 
+      - name: check if version already exists on registry
+        id: version
+        if: steps.guard.outputs.ready == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.force == true)
+        run: |
+          python3 - <<'EOF'
+          import os
+          import sys
+          import tomllib
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          with open("pyproject.toml", "rb") as f:
+              project = tomllib.load(f)["project"]
+
+          name = project["name"]
+          version = project["version"]
+          url = (
+              "https://api.comfy.org/nodes/"
+              f"{urllib.parse.quote(name, safe='')}/versions/"
+              f"{urllib.parse.quote(version, safe='')}"
+          )
+          skip = "false"
+          try:
+              with urllib.request.urlopen(url, timeout=15) as resp:
+                  if 200 <= resp.status < 300:
+                      print(f"{name} {version} already exists on Comfy Registry. Skipping publish.")
+                      skip = "true"
+          except urllib.error.HTTPError as exc:
+              if exc.code == 404:
+                  print(f"{name} {version} is not yet on Comfy Registry. Proceeding to publish.")
+              else:
+                  print(
+                      f"::warning::Could not verify {name} {version} on Comfy Registry (HTTP {exc.code}); proceeding.",
+                      file=sys.stderr,
+                  )
+          except (urllib.error.URLError, TimeoutError) as exc:
+              print(
+                  f"::warning::Could not reach Comfy Registry ({exc}); proceeding.",
+                  file=sys.stderr,
+              )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"skip={skip}\n")
+          EOF
+
       - uses: Comfy-Org/publish-node-action@main
-        if: steps.guard.outputs.ready == 'true'
+        if: steps.guard.outputs.ready == 'true' && steps.version.outputs.skip != 'true'
         with:
           personal_access_token: ${{ secrets.REGISTRY_ACCESS_TOKEN }}
