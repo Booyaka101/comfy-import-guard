@@ -1,0 +1,66 @@
+name: Publish to PyPI
+
+# Publishes comfy-import-guard to PyPI via OIDC Trusted Publishing when a
+# v*.*.* tag is pushed (or on workflow_dispatch with an optional existing tag).
+# Separate from publish-registry.yml, which handles the Comfy Registry.
+#
+# PyPI Trusted Publisher registration must match:
+#   Booyaka101 / comfy-import-guard / pypi-publish.yml (environment: pypi)
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing git tag to publish (e.g. v1.6.2). Leave empty to use the selected ref.
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install --upgrade pip build twine
+          pip install ".[dev]"
+      - name: Assert zero third-party runtime deps
+        run: |
+          python -c "
+          import importlib.metadata as md
+          runtime = [r for r in (md.requires('comfy-import-guard') or []) if 'extra ==' not in r]
+          assert runtime == [], runtime
+          print('runtime dependencies:', runtime)
+          "
+      - run: python -m pytest tests -q
+      - run: python -m build
+      - run: python -m twine check dist/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: python-dist
+          path: dist/
+
+  publish-pypi:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: python-dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
